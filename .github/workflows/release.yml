@@ -1,0 +1,52 @@
+# 打 tag 时创建 GitHub Release。
+# 只有 tag 会触发；分支推送不会创建 Release。
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 与 Docker 发布流程相同的校验：tag 必须等于 package.json 的 version，
+      # 否则会同时出现「有 Release、没镜像」的错位状态。
+      - name: Check tag matches package.json version
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${version}. Bump package.json before tagging."
+            exit 1
+          fi
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          draft: false
+          # -rc / -beta 这类 tag 自动标成预发布
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          generate_release_notes: true
+          body: |
+            Docker 镜像（由同一 tag 的 `Docker Build and Publish` 流程构建）：
+
+            ```bash
+            docker pull ghcr.io/motues/3d-gravity-chess:${{ github.ref_name }}
+            docker run -d --name gravity-chess -p 3000:3000 -e PORT=3000 \
+              ghcr.io/motues/3d-gravity-chess:${{ github.ref_name }}
+            ```
+
+            镜像同时带有去掉 `v` 的版本标签（例如 `0.1.0`、`0.1`），正式版还会更新 `latest`。
+            仓库若为私有，拉取前需先 `docker login ghcr.io`。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

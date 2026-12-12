@@ -1,0 +1,26 @@
+services:
+  gravity-chess:
+    build: .
+    # 与 CI 发布到 GHCR 的镜像同名：docker compose pull 会拉已发布的版本，
+    # docker compose up --build 仍然按本地 Dockerfile 构建。
+    image: ghcr.io/motues/3d-gravity-chess:latest
+    container_name: 3d-gravity-chess
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DEFAULT_SIZE: "5"
+      # 断线后保留房间 2 分钟；房间 30 分钟无操作回收
+      RESUME_GRACE_MS: "120000"
+      ROOM_IDLE_MS: "1800000"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

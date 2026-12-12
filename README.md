@@ -1,0 +1,202 @@
+# 三维重力棋 · 3D Gravity Chess
+
+一个可以直接部署到服务器的三维重力棋：Canvas 2D 手写透视投影，**只有两种棋盘模式**——5 × 5 × 5 四子棋、6 × 6 × 6 五子棋；支持**本地双人**、**房间号 / 随机匹配联机**与**人机对战**。
+
+![本地双人对局](doc/images/game-local.png)
+
+## 功能
+
+- **两种棋盘模式**：`5 × 5 × 5` 连 4 子即胜；`6 × 6 × 6` 连 5 子即胜。切换即重开本局，跨局战绩保留。
+- **本地双人**：同一台设备轮流落子，支持悔棋、清空战绩、切换先手。
+- **联机对战**：创建 6 位数字房间号 → 对手输入房间号加入；或直接随机匹配（只匹配同棋盘模式）。服务端权威判定，断线可凭令牌重连。
+- **对手状态实时可见**：房间面板有在线状态点——对手在线 / 掉线等待重连 / 已离开，掉线与离开都会立即弹提示。
+- **每步限时**：建房时可选 30 秒 / 60 秒 / 不限（默认 30 秒，可用 `MOVE_TIMEOUT_MS` 改服务端默认值）；倒计时结束由服务端 AI 代当前回合方落子，落子记录里标 `AI`。
+- **房间不会瞬间消失**：一方主动离开只释放自己的席位，对手会看到提示并可以跟着离开；双方都离开后房间才自动解散。
+- **人机对战**：电脑执黄，简单 / 中等 / 困难三档；AI 在 Web Worker 中搜索，不阻塞界面。困难档每步约 2.5 秒，会做威胁搜索（VCF）、查开局库、并带置换表与静态搜索；简单档限深限宽、偶尔随手。
+- 三维 13 方向连珠判定（轴向、面对角线、体对角线），5³ 四连、6³ 五连由同一套规则派生。
+- **分层视图**：棋盘下方一行小图，从顶层到底层摊平每一层；可悬停高亮整根柱子，也可以直接点击小图落子。
+- 拖拽旋转、滚轮缩放、键盘选列落子、获胜连线高亮、最后一手定位、落子动画。
+- **棋盘读数更轻**：底面保留细棋盘格与外框，透明的立体空间只勾勒四条竖棱和顶面轮廓，空格用一颗极小确认点标示；底面外侧显示列字母与行号，随视角停在镜头最近的两条边上，旋转后依然读得到坐标。
+- **净屏模式**：右上角「隐藏格线」一键收起所有格线、立体轮廓与中心点，只看底面棋盘和棋子，再点一次复原。
+- 无前端构建步骤：`public/js/*.mjs` 源码直接上浏览器，服务端启动时用 esbuild 压一遍再下发。
+
+![联机房间](doc/images/game-online.png)
+
+## 界面
+
+深色石墨主题：界面层是中性的灰，颜色只留给棋子（红 / 黄）。层次靠留白、对齐、1px 分隔线和字重建立，不用卡片堆叠、渐变按钮和发光。
+
+- 设计令牌集中在 `public/styles.css` 的 `:root`：底色、分隔线、字色层级、棋子配色、棋盘取色都在这里。
+- 画布不写死颜色：`public/js/palette.mjs` 把 CSS 变量读成 RGB 三元组，`render.mjs` 据此绘制，换主题只改一个文件。
+- 棋子用离屏精灵缓存（哑光球体 + 一道窄高光），满盘时也不会每帧重建渐变对象。
+- 响应式：> 960px 左右分栏；≤ 960px 单列；≤ 560px 分层小图缩小后换行，不横向切断。
+- 联机模式下难度 / 先手 / 悔棋与重开不参与，直接收起，避免整列变成灰按钮。
+
+## 快速开始
+
+需要 Node.js ≥ 20（推荐 22）与 pnpm。
+
+```bash
+pnpm install
+pnpm dev            # 开发模式（tsx watch）
+# 打开 http://localhost:3000
+```
+
+生产构建：
+
+```bash
+pnpm build          # tsc → dist/
+pnpm start          # node dist/server.js
+```
+
+## Docker 部署
+
+```bash
+# 本地构建
+docker compose up -d --build
+
+# 或者直接用 CI 发布到 GHCR 的镜像（钉版本比 latest 稳）
+docker compose pull && docker compose up -d
+# 访问 http://<服务器地址>:3000
+```
+
+或直接构建镜像：
+
+```bash
+docker build -t 3d-gravity-chess .
+docker run -d --name gravity-chess -p 3000:3000 -e PORT=3000 3d-gravity-chess
+```
+
+放在 Nginx / Caddy 后面时记得放行 WebSocket（socket.io 会先试 WebSocket，失败自动回落 polling）：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 120s;
+}
+```
+
+## 发布与镜像
+
+镜像只通过**打 tag** 发布，推分支不会触发：
+
+```bash
+# 1. 先把版本号写进 package.json（tag 必须与它一致，CI 会校验）
+# 2. 提交后打 tag 并推送
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+推送 tag 后两个 workflow 并行跑（见 `.github/workflows/`）：
+
+| 工作流 | 触发 | 做什么 |
+| --- | --- | --- |
+| `Docker Build and Publish` | `v` 开头的 tag | 先跑 `pnpm typecheck` + `pnpm test`，通过后构建镜像推到 GHCR `ghcr.io/motues/3d-gravity-chess`，标签为 `0.1.0`、`0.1`、`v0.1.0`，正式版另加 `latest` |
+| `Release` | `v` 开头的 tag | 用该 tag 建 GitHub Release，附自动生成的变更记录与拉取命令 |
+
+测试不过就不会出镜像；tag 与 `package.json` 的 `version` 不一致也会在第一步失败，避免发布版本号对不上的镜像。
+
+直接拉起已发布的镜像：
+
+```bash
+docker pull ghcr.io/motues/3d-gravity-chess:latest
+docker run -d --name gravity-chess -p 3000:3000 -e PORT=3000 \
+  ghcr.io/motues/3d-gravity-chess:latest
+```
+
+- 仓库是私有的，所以 GHCR 里的包默认也是私有：拉取前 `docker login ghcr.io -u <用户名> -p <PAT>`，或在包的设置里改成 public。
+- 升级镜像后容器重启会清空房间与比分（状态只在内存里），建议挑空闲时段发布。
+- `/healthz` 返回 `version`，即镜像构建时 `package.json` 的版本；也可用 `APP_VERSION` 覆盖。
+
+## 配置（环境变量）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | `3000` | 监听端口（Docker 内部固定用它） |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `APP_VERSION` | 取 `package.json` 的版本 | `/healthz` 与启动日志里报告的版本号 |
+| `DEFAULT_SIZE` | `5` | 随机匹配 / 建房默认边长，只接受 5 或 6 |
+| `MOVE_TIMEOUT_MS` | `30000` | 联机每步限时默认值（毫秒，0 表示不限时），超时由 AI 代下 |
+| `MATCH_TIMEOUT_MS` | `60000` | 随机匹配排队超时 |
+| `RESUME_GRACE_MS` | `120000` | 双方都掉线后房间保留时长（重连窗口） |
+| `ROOM_IDLE_MS` | `1800000` | 房间无操作回收时长 |
+| `MAX_ROOMS` | `2000` | 同时存在的房间上限 |
+
+房间、匹配队列与比分都在内存里：**重启即清空**，适合单实例部署；多实例需要额外的粘性会话与共享房间状态（当前未实现）。
+
+### 容量与已知限制
+
+- 联机超时的那一手由服务端 AI 在**主线程**里算（约 50–90 ms，6³ 更慢）。同时超时的房间一多，事件循环会被短时拖慢：默认 30 秒一手的房间里基本遇不到，把 `MOVE_TIMEOUT_MS` 压到 1 秒级再堆几十个房间才明显。要扛更大并发，得把代下挪进 worker_threads。
+- 没有内置限流，也没有房间号猜解防护：对公网开放时建议放在 Nginx / Caddy 后面，按 IP 限制连接数与请求速率。
+- `MAX_ROOMS` 是全局房间上限（默认 2000），每个房间最多占两个连接；房间空置后按 `RESUME_GRACE_MS` / `ROOM_IDLE_MS` 回收。
+
+## 联机规则与重连
+
+- 房主固定红方、先手；加入者固定黄方。房主可在等待阶段切换 5³ / 6³，对局开始后锁定。
+- 5 × 5 × 5 判四连，6 × 6 × 6 判五连；服务端根据边长自动选择所需连珠数。
+- 服务端校验回合、坐标、满列与终局；客户端只发 `game:drop {x, y}`，等服务端广播 `game:move` 后再落子，避免两边状态不一致。
+- **每步限时**：服务端持有回合计时器，超时由 `src/ai.ts` 代当前回合一子并广播 `auto: true`；任一方掉线时暂停计时，重连后用**剩下的**时间继续（不会重新给满额，反复断线刷不出额外思考时间）。
+- **悔棋在联机模式关闭**；「再来一局」需要双方各点一次，第二票触发重开并交换先手，比分跨局累计。
+- 断线不立即销毁房间：对手会看到「对手掉线，等待重连」，房间保留 `RESUME_GRACE_MS`；客户端把 `{code, token}` 存在 localStorage，刷新页面会自动回到原房间，重连后继续对局。
+- 主动离开只释放自己的席位（令牌作废），对手会看到「对手已离开房间」；**双方都离开后房间才自动解散**，房间无操作超过 `ROOM_IDLE_MS` 也会被回收。
+
+## 测试
+
+```bash
+pnpm typecheck      # TypeScript 类型检查
+pnpm test           # 棋规 / 引擎一致性 / AI 战术 / 房间状态机 + socket.io 端到端测试
+pnpm test:browser   # 真实 Chrome 冒烟（需先启动服务，本机装 Chrome 或 Edge）
+pnpm bench:ai stats # AI 基准：每步耗时、深度、节点吞吐
+pnpm bench:ai match hard medium 20 5   # 自对弈胜率（交替先手）
+```
+
+端到端测试会真的起一个 HTTP + socket.io 实例，覆盖建房、加入、落子判胜、再来一局、断线重连、随机匹配、超时 AI 代下与对手离开后的房间保留 / 解散。
+
+引擎侧另有 `test/engine.test.ts`：把增量维护的「一步成线点」与暴力落子判定逐格比对、make/unmake 复原、以及开局库在 8 种对称变换下的键一致性 —— 这几条是 AI 不走送死棋的底线。
+
+`pnpm gen:book` 重新生成开局库（`src/engine/book-data.ts`），`pnpm tune:ai` 用自对弈爬山调评估参数。两者都是离线工具，不进默认测试。
+
+浏览器冒烟覆盖两种棋盘模式、5³ 四连 / 6³ 五连判胜、分层视图落子、净屏开关、每步限时与对手在线状态、两个页面联机同步、刷新自动重连、本地/联机比分隔离、人机应手与窄屏布局；可用 `BASE_URL` / `CHROME_PATH` 指定地址与浏览器。
+
+## 目录结构
+
+```
+src/                TypeScript 服务端
+  app.ts            Hono + 静态资源 + 压缩中间件 + socket.io 装配
+  server.ts         入口：监听端口与优雅退出
+  game.ts           13 方向棋规（5³ 连四 / 6³ 连五，纯函数）
+  rooms.ts          房间注册表与对局状态机
+  engine/           AI 引擎（平台无关，服务端与浏览器共用同一份源码）
+    geometry.ts     直线 / 窗口 / 每格所属窗口 / 静态位置分
+    position.ts     扁平棋盘 + 增量窗口计数、评估、威胁、哈希
+    search.ts       PVS + 置换表 + 杀手/历史 + 静态搜索 + 时间/节点控制
+    threat.ts       VCF 威胁空间搜索
+    book.ts         开局库查表（8 种对称归一化）
+    book-data.ts    开局库数据（pnpm gen:book 生成）
+    params.ts       评估参数（pnpm tune:ai 可调）
+    index.ts        难度档与对外入口
+  ai.ts             服务端代下 AI（转调 engine）
+  engine-bundle.ts  启动时把 engine 打成 ESM，供浏览器 Worker 加载
+  matchmaking.ts    随机匹配队列
+  online.ts         socket.io 协议（含每步限时 / 超时 AI 代下）
+  minify.ts         运行时压缩前端资源
+  config.ts         环境变量配置
+public/             无构建步骤的前端
+  index.html        只放结构
+  styles.css        样式
+  js/               ES module 模块（main / online / render / ai / ...）
+tools/              离线工具：bench（棋力基准）、gen-book（开局库）、tune（调参）
+test/               单测、端到端与浏览器冒烟测试
+doc/                架构与协议文档、截图
+legacy/             拆分前的单文件版本（仅作对照，不参与运行）
+```
+
+更细的模块划分与协议字段见 [doc/architecture.md](doc/architecture.md) 与 [doc/protocol.md](doc/protocol.md)。
+
+## License
+
+MIT

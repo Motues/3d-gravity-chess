@@ -1,0 +1,53 @@
+{
+  "name": "3d-gravity-chess",
+  "version": "0.1.0",
+  "description": "三维重力棋 · 5×5×5 四子 / 6×6×6 五子，支持本地双人 / 联机房间 / AI 对战",
+  "private": true,
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts",
+    "test:browser": "node test/browser-smoke.mjs",
+    "bench:ai": "tsx tools/bench.ts",
+    "gen:book": "tsx tools/gen-book.ts",
+    "tune:ai": "tsx tools/tune.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "author": "Motues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Motues/3d-gravity-chess.git"
+  },
+  "homepage": "https://github.com/Motues/3d-gravity-chess#readme",
+  "bugs": {
+    "url": "https://github.com/Motues/3d-gravity-chess/issues"
+  },
+  "keywords": [
+    "3d",
+    "four-in-a-row",
+    "gomoku",
+    "socket.io",
+    "canvas",
+    "game"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "esbuild": "^0.28.2",
+    "hono": "^5.0.1",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "playwright-core": "1.56.1",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,707 @@
+/**
+ * Canvas 渲染：底面棋盘、分层网格、透明立柱、棋子精灵、落子动画、
+ * 获胜高亮与当前列预览。
+ *
+ * 全部依赖 state 的只读数据；上下文来自 dom.mjs；颜色来自 palette.mjs
+ * （也就是 styles.css 里的设计令牌），因此界面换肤时棋盘会跟着一起变。
+ *
+ * 绘制原则：靠明度与层次表达体积，不靠发光。所有 "lighter" 混合与
+ * shadowBlur 光晕都已移除——棋子本身才是视觉焦点。
+ */
+
+import { CONFIG, TAU, cellKey, clamp } from "./config.mjs";
+import { getDropZ } from "./board.mjs";
+import { ctx } from "./dom.mjs";
+import { playerPalette, rgba, tone } from "./palette.mjs";
+import { state } from "./state.mjs";
+import {
+  cameraDepth,
+  project3DTo2D,
+  projectWorld,
+  updateProjection,
+} from "./projection.mjs";
+import { isHumanTurn } from "./turn.mjs";
+
+/** 列字母与行号使用的字符集：A.. 对应 x 轴，数字对应 y 轴。 */
+const AXIS_LETTERS = "ABCDEFGHIJ";
+
+const bx = (index) => (index - state.N / 2) * CONFIG.CELL;
+const by = (index) => (index - state.N / 2) * CONFIG.CELL;
+const cxw = (x) => (x - (state.N - 1) / 2) * CONFIG.CELL;
+const cyw = (y) => (y - (state.N - 1) / 2) * CONFIG.CELL;
+const topZ = () => state.N * CONFIG.LAYER;
+
+function columnIsFull(x, y) {
+  return getDropZ(state.board, x, y) < 0;
+}
+
+function getActiveColumn() {
+  // 鼠标悬停优先；只有键盘选过列时才把 selected 当作"当前列"，
+  // 否则空棋盘上会凭空浮着一个红框，看起来像没清干净的辅助线。
+  if (state.hover) return state.hover;
+  return state.keyboard ? state.selected : null;
+}
+
+function sameColumn(a, b) {
+  return Boolean(a) && Boolean(b) && a.x === b.x && a.y === b.y;
+}
+
+function tracePolygon(points) {
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i += 1) {
+    ctx.lineTo(points[i].x, points[i].y);
+  }
+  ctx.closePath();
+}
+
+/** 极轻的背景明暗：中心略亮、四角略沉，用来把棋盘托出来。 */
+function drawAmbient() {
+  const w = state.view.width;
+  const h = state.view.height;
+
+  const haze = ctx.createRadialGradient(
+    w * 0.5, h * 0.44, 0,
+    w * 0.5, h * 0.44, Math.max(w, h) * 0.74,
+  );
+  haze.addColorStop(0, tone("--cv-haze", "rgba(58, 66, 76, 0.30)"));
+  haze.addColorStop(0.55, tone("--cv-haze-mid", "rgba(26, 30, 36, 0.14)"));
+  haze.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.fillStyle = haze;
+  ctx.fillRect(0, 0, w, h);
+
+  const vignette = ctx.createRadialGradient(
+    w * 0.5, h * 0.5, Math.min(w, h) * 0.30,
+    w * 0.5, h * 0.5, Math.max(w, h) * 0.80,
+  );
+  vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
+  vignette.addColorStop(1, tone("--cv-vignette", "rgba(0, 0, 0, 0.34)"));
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, w, h);
+}
+
+/** 底面：一块实体棋盘板 + 细网格，没有外发光。 */
+function drawFloor() {
+  const N = state.N;
+  const half = N * CONFIG.CELL * 0.5;
+  const z = 0;
+  const corners = [
+    projectWorld(-half, -half, z),
+    projectWorld(half, -half, z),
+    projectWorld(half, half, z),
+    projectWorld(-half, half, z),
+  ];
+
+  tracePolygon(corners);
+  const minY = Math.min(...corners.map((p) => p.y));
+  const maxY = Math.max(...corners.map((p) => p.y));
+  const floorGradient = ctx.createLinearGradient(0, minY, 0, maxY);
+  floorGradient.addColorStop(0, tone("--cv-floor-a", "rgba(30, 33, 38, 0.92)"));
+  floorGradient.addColorStop(1, tone("--cv-floor-b", "rgba(19, 21, 25, 0.94)"));
+  ctx.fillStyle = floorGradient;
+  ctx.fill();
+
+  // 棋盘格：两种极接近的明度，只用来帮助判断格子边界。
+  for (let x = 0; x < N; x += 1) {
+    for (let y = 0; y < N; y += 1) {
+      const x0 = bx(x);
+      const y0 = by(y);
+      const x1 = bx(x + 1);
+      const y1 = by(y + 1);
+      const tile = [
+        projectWorld(x0, y0, z),
+        projectWorld(x1, y0, z),
+        projectWorld(x1, y1, z),
+        projectWorld(x0, y1, z),
+      ];
+      tracePolygon(tile);
+      ctx.fillStyle = (x + y) % 2 === 0
+        ? tone("--cv-tile-a", "rgba(255, 255, 255, 0.022)")
+        : tone("--cv-tile-b", "rgba(0, 0, 0, 0.10)");
+      ctx.fill();
+    }
+  }
+
+  // 净屏模式只保留底面与棋子：格线、外框、角点全部省略。
+  if (state.cleanView) return;
+
+  ctx.save();
+  ctx.beginPath();
+  for (let i = 0; i <= N; i += 1) {
+    const wx = bx(i);
+    const wy = by(i);
+    let p1 = projectWorld(wx, -half, z);
+    let p2 = projectWorld(wx, half, z);
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    p1 = projectWorld(-half, wy, z);
+    p2 = projectWorld(half, wy, z);
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+  }
+  ctx.strokeStyle = tone("--cv-grid", "rgba(255, 255, 255, 0.07)");
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.restore();
+
+  // 外框比内部格线略重，勾出棋盘轮廓。
+  tracePolygon(corners);
+  ctx.strokeStyle = tone("--cv-frame", "rgba(255, 255, 255, 0.14)");
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  for (let i = 0; i < corners.length; i += 1) {
+    const p = corners[i];
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 1.8, 0, TAU);
+    ctx.fillStyle = tone("--cv-corner", "rgba(255, 255, 255, 0.24)");
+    ctx.fill();
+  }
+}
+
+/**
+ * 立方体骨架：地面 + 四条竖棱 + 一个顶面轮廓。
+ *
+ * 早期版本把每一层的网格、每根立柱的顶框都画出来，空旷的上半部分就变成了
+ * 一只铁笼，把棋子压得没有存在感。现在只留一副"玻璃展柜"的骨架：
+ * 高度感交给格心点，落点反馈交给悬停时出现的那一根立柱。
+ */
+function drawCubeEdges() {
+  if (state.cleanView) return;
+  const half = state.N * CONFIG.CELL * 0.5;
+  const top = topZ();
+  const corners = [
+    [-half, -half],
+    [half, -half],
+    [half, half],
+    [-half, half],
+  ];
+
+  ctx.save();
+  ctx.strokeStyle = tone("--cv-grid-hi", "rgba(255, 255, 255, 0.12)");
+  ctx.lineWidth = 1;
+
+  // 四条竖棱。
+  ctx.globalAlpha = 0.3;
+  ctx.beginPath();
+  for (let i = 0; i < corners.length; i += 1) {
+    const bottom = projectWorld(corners[i][0], corners[i][1], 0);
+    const roof = projectWorld(corners[i][0], corners[i][1], top);
+    ctx.moveTo(bottom.x, bottom.y);
+    ctx.lineTo(roof.x, roof.y);
+  }
+  ctx.stroke();
+
+  // 顶面轮廓：一条闭合细线，交代"棋盘的高度到这里为止"。
+  ctx.globalAlpha = 0.42;
+  ctx.beginPath();
+  for (let i = 0; i < corners.length; i += 1) {
+    const p = projectWorld(corners[i][0], corners[i][1], top);
+    if (i === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * 棋盘底部的行列编号：A.. 沿镜头最近的一条边，1..N 沿另一条边，
+ * 贴在底面外侧，随视角一起转动，始终朝向观察者。
+ */
+function drawAxisLabels() {
+  if (state.cleanView) return;
+  const N = state.N;
+  const basis = state.view.basis;
+  if (!basis) return;
+
+  const half = N * CONFIG.CELL * 0.5;
+  const gap = CONFIG.CELL * 0.28;
+  const signX = basis.w.x >= 0 ? 1 : -1;
+  const signY = basis.w.y >= 0 ? 1 : -1;
+  const edgeX = signX * (half + gap);
+  const edgeY = signY * (half + gap);
+
+  const draw = (text, wx, wy) => {
+    const p = projectWorld(wx, wy, 0.02);
+    if (p.depth <= 0.04) return;
+    const cellPx = (CONFIG.CELL * state.view.scale) / p.depth;
+    const size = Math.round(clamp(cellPx * 0.23, 9, 15));
+    ctx.font = `400 ${size}px ${tone("--cv-axis-font", '"Segoe UI", "Microsoft YaHei", sans-serif')}`;
+    ctx.fillText(text, p.x, p.y);
+  };
+
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = tone("--cv-axis", "rgba(255, 255, 255, 0.30)");
+
+  for (let i = 0; i < N; i += 1) {
+    draw(AXIS_LETTERS[i], cxw(i), edgeY);
+    draw(String(i + 1), edgeX, cyw(i));
+  }
+  ctx.restore();
+}
+
+/**
+ * 每个空格中心的小点：用一颗粒子大小的点确认格子位置，
+ * 越靠后越小越淡，帮助在透明立柱里分辨格与格。
+ */
+function drawCellDots() {
+  if (state.cleanView) return;
+  const N = state.N;
+  const scale = state.view.scale;
+  if (scale <= 0) return;
+
+  const dots = [];
+  let minDepth = Infinity;
+  let maxDepth = -Infinity;
+
+  for (let x = 0; x < N; x += 1) {
+    for (let y = 0; y < N; y += 1) {
+      for (let z = 0; z < N; z += 1) {
+        if (state.board[x][y][z]) continue;
+        const p = projectWorld(cxw(x), cyw(y), (z + 0.5) * CONFIG.LAYER);
+        if (p.depth <= 0.05) continue;
+        if (p.depth < minDepth) minDepth = p.depth;
+        if (p.depth > maxDepth) maxDepth = p.depth;
+        dots.push({ x: p.x, y: p.y, depth: p.depth });
+      }
+    }
+  }
+  if (!dots.length) return;
+
+  const span = Math.max(0.001, maxDepth - minDepth);
+  ctx.save();
+  ctx.fillStyle = tone("--cv-dot", "rgba(255, 255, 255, 0.55)");
+  for (let i = 0; i < dots.length; i += 1) {
+    const d = dots[i];
+    const radius = clamp((CONFIG.CELL * scale) / d.depth * 0.024, 0.7, 2.4);
+    ctx.globalAlpha = 0.11 - ((d.depth - minDepth) / span) * 0.05;
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, radius, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/** 立柱边线只画当前悬停/选中的那一根，而且只画还空着的那一段。 */
+function drawColumnGuides() {
+  if (state.cleanView || state.gameOver) return;
+  const active = getActiveColumn();
+  if (!active) return;
+
+  const halfCell = CONFIG.CELL * 0.5;
+  const wx = cxw(active.x);
+  const wy = cyw(active.y);
+  const full = columnIsFull(active.x, active.y);
+  const color = full ? null : playerPalette(state.currentPlayer);
+  // 从"下一枚会落到的位置"画到顶面：空柱就是整根，堆满的柱子只剩一点点。
+  const filled = getDropZ(state.board, active.x, active.y);
+  const baseZ = full || filled < 0 ? topZ() : Math.max(0, filled) * CONFIG.LAYER;
+  const corners = [
+    [wx - halfCell, wy - halfCell],
+    [wx + halfCell, wy - halfCell],
+    [wx + halfCell, wy + halfCell],
+    [wx - halfCell, wy + halfCell],
+  ];
+
+  ctx.save();
+  ctx.strokeStyle = color
+    ? rgba(color.rgb, 0.20)
+    : tone("--cv-guide-full", "rgba(255, 255, 255, 0.1)");
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i < 4; i += 1) {
+    const [px, py] = corners[i];
+    const bottom = projectWorld(px, py, baseZ);
+    const top = projectWorld(px, py, topZ());
+    if (top.y >= bottom.y - 0.5) continue;
+    ctx.moveTo(bottom.x, bottom.y);
+    ctx.lineTo(top.x, top.y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+
+/** 计算落子动画当前的 z 高度（世界坐标）。 */
+function animationWorldZ(now) {
+  const a = state.animation;
+  if (!a) return 0;
+  const t = Math.min(1, Math.max(0, (now - a.start) / a.duration));
+  const eased = t * t; // 加速下落，模拟重力
+  const startZ = topZ() + CONFIG.LAYER * 0.86;
+  const endZ = (a.z + 0.5) * CONFIG.LAYER;
+  return startZ + (endZ - startZ) * eased;
+}
+
+/**
+ * 预渲染棋子精灵：把球体、暗部边缘和高光缓存到离屏画布，
+ * 避免满棋盘时每帧重复创建数百个渐变对象，显著提升帧率。
+ *
+ * 质感取向：哑光棋子，靠明暗关系和一道窄高光表达体积，外圈不加光晕。
+ */
+const ORB_SPRITE_SIZE = 256;
+const ORB_SPRITE_RADIUS = 88;
+const ORB_SPRITE_SCALE = (ORB_SPRITE_SIZE * 0.5) / ORB_SPRITE_RADIUS;
+const orbSpriteCache = new Map();
+
+function createOrbSprite(player) {
+  const colors = playerPalette(player);
+  const canvas = document.createElement("canvas");
+  canvas.width = ORB_SPRITE_SIZE;
+  canvas.height = ORB_SPRITE_SIZE;
+  const g = canvas.getContext("2d");
+  if (!g) return canvas;
+
+  const center = ORB_SPRITE_SIZE * 0.5;
+  const r = ORB_SPRITE_RADIUS;
+
+  // 球体主体：偏左上的亮部，右下压暗。
+  const sphere = g.createRadialGradient(
+    center - r * 0.34,
+    center - r * 0.40,
+    r * 0.05,
+    center,
+    center,
+    r * 1.04,
+  );
+  sphere.addColorStop(0, colors.bright);
+  sphere.addColorStop(0.16, colors.mid);
+  sphere.addColorStop(0.62, colors.mid);
+  sphere.addColorStop(1, colors.dark);
+  g.beginPath();
+  g.arc(center, center, r, 0, TAU);
+  g.fillStyle = sphere;
+  g.fill();
+
+  // 下缘环境遮蔽：让棋子"坐"在格子上，而不是浮着。
+  const shade = g.createRadialGradient(
+    center + r * 0.18,
+    center + r * 0.52,
+    r * 0.12,
+    center + r * 0.18,
+    center + r * 0.52,
+    r * 1.1,
+  );
+  shade.addColorStop(0, "rgba(0, 0, 0, 0.24)");
+  shade.addColorStop(1, "rgba(0, 0, 0, 0)");
+  g.beginPath();
+  g.arc(center, center, r, 0, TAU);
+  g.fillStyle = shade;
+  g.fill();
+
+  // 深色边缘：和背景分开，不加发光。
+  g.lineWidth = r * 0.055;
+  g.strokeStyle = "rgba(0, 0, 0, 0.34)";
+  g.beginPath();
+  g.arc(center, center, r - g.lineWidth * 0.5, 0, TAU);
+  g.stroke();
+
+  // 窄高光：一小片，不铺满上半球。
+  g.beginPath();
+  g.ellipse(
+    center - r * 0.26,
+    center - r * 0.34,
+    r * 0.22,
+    r * 0.12,
+    -0.6,
+    0,
+    TAU,
+  );
+  g.fillStyle = "rgba(255, 255, 255, 0.34)";
+  g.fill();
+
+  // 高光下方的一点点反光，避免球体看起来像纯色圆片。
+  g.beginPath();
+  g.ellipse(
+    center + r * 0.16,
+    center + r * 0.42,
+    r * 0.28,
+    r * 0.10,
+    0.24,
+    0,
+    TAU,
+  );
+  g.fillStyle = "rgba(255, 255, 255, 0.07)";
+  g.fill();
+
+  return canvas;
+}
+
+function getOrbSprite(player) {
+  // 缓存键带上配色：换主题后精灵会按新颜色重建，而不是继续用旧图。
+  const colors = playerPalette(player);
+  const key = `${player}:${colors.bright}:${colors.mid}:${colors.dark}`;
+  if (!orbSpriteCache.has(key)) {
+    orbSpriteCache.set(key, createOrbSprite(player));
+  }
+  return orbSpriteCache.get(key);
+}
+
+/** 画一枚棋子（使用缓存精灵）。 */
+function drawOrb(wx, wy, wz, player, options = {}) {
+  const p = projectWorld(wx, wy, wz);
+  if (p.depth <= 0.02) return;
+
+  const radius = CONFIG.PIECE_RADIUS * state.view.scale / p.depth;
+  if (radius < 0.7) return;
+
+  const colors = playerPalette(player);
+  const alpha = options.alpha === undefined ? 1 : options.alpha;
+  const x = p.x;
+  const y = p.y;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  const drawSize = radius * 2 * ORB_SPRITE_SCALE;
+  ctx.drawImage(
+    getOrbSprite(player),
+    x - drawSize * 0.5,
+    y - drawSize * 0.5,
+    drawSize,
+    drawSize,
+  );
+
+  // 获胜棋子：一圈细白环，而不是发光。
+  if (options.winning) {
+    ctx.beginPath();
+    ctx.arc(x, y, radius * 1.16, 0, TAU);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+    ctx.lineWidth = Math.max(1.2, radius * 0.1);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, radius * 1.4, 0, TAU);
+    ctx.strokeStyle = rgba(colors.rgb, 0.45);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/** 按深度排序绘制棋子与柱顶边框，保证前后遮挡大致正确。 */
+function drawSceneObjects(now) {
+  const N = state.N;
+  const winSet = new Set(state.winningCells.map((c) => cellKey(c.x, c.y, c.z)));
+  const items = [];
+  const anim = state.animation;
+
+  for (let x = 0; x < N; x += 1) {
+    for (let y = 0; y < N; y += 1) {
+      for (let z = 0; z < N; z += 1) {
+        const player = state.board[x][y][z];
+        if (!player) continue;
+        if (anim && anim.x === x && anim.y === y && anim.z === z) continue;
+
+        const wx = cxw(x);
+        const wy = cyw(y);
+        const wz = (z + 0.5) * CONFIG.LAYER;
+        items.push({
+          type: "piece",
+          x,
+          y,
+          z,
+          player,
+          wx,
+          wy,
+          wz,
+          winning: winSet.has(cellKey(x, y, z)),
+          depth: cameraDepth(wx, wy, wz),
+        });
+      }
+    }
+  }
+
+  // 动画中的棋子也参与深度排序，随下落高度更新深度。
+  if (anim) {
+    const wz = animationWorldZ(now);
+    items.push({
+      type: "piece",
+      x: anim.x,
+      y: anim.y,
+      z: anim.z,
+      player: anim.player,
+      wx: cxw(anim.x),
+      wy: cyw(anim.y),
+      wz,
+      animated: true,
+      winning: false,
+      depth: cameraDepth(cxw(anim.x), cyw(anim.y), wz),
+    });
+  }
+
+  // 远 → 近。
+  items.sort((a, b) => b.depth - a.depth);
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    drawOrb(item.wx, item.wy, item.wz, item.player, { winning: item.winning });
+  }
+}
+
+/** 高亮获胜的连续棋子与连线：细线 + 细环，静止显示。 */
+function drawWinningHighlight() {
+  if (!state.gameOver || !Array.isArray(state.winningCells) || state.winningCells.length < state.winLength) {
+    return;
+  }
+
+  const winner = state.winner === "draw" ? 1 : state.winner;
+  const colors = playerPalette(winner);
+  const points = state.winningCells.map((cell) => ({
+    ...cell,
+    p: project3DTo2D(cell.x, cell.y, cell.z),
+  }));
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(points[0].p.x, points[0].p.y);
+  for (let i = 1; i < points.length; i += 1) {
+    ctx.lineTo(points[i].p.x, points[i].p.y);
+  }
+  ctx.strokeStyle = rgba(colors.rgb, 0.72);
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  for (let i = 0; i < points.length; i += 1) {
+    const p = points[i].p;
+    const radius = CONFIG.PIECE_RADIUS * state.view.scale / p.depth;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radius * 1.12, 0, TAU);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.88)";
+    ctx.lineWidth = Math.max(1, radius * 0.07);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** 画悬停/键盘选中列的高亮、落点提示与顶部预览棋子。 */
+function drawActiveOverlay() {
+  if (state.gameOver) return;
+  const active = getActiveColumn();
+  if (!active) return;
+
+  const full = columnIsFull(active.x, active.y);
+  const colors = full
+    ? { rgb: tone("--cv-blocked-rgb", "148, 152, 158") }
+    : playerPalette(state.currentPlayer);
+  const hovered = sameColumn(state.hover, active);
+  const halfCell = CONFIG.CELL * 0.5;
+  const wx = cxw(active.x);
+  const wy = cyw(active.y);
+  const z = topZ() + 0.014;
+  const points = [
+    projectWorld(wx - halfCell, wy - halfCell, z),
+    projectWorld(wx + halfCell, wy - halfCell, z),
+    projectWorld(wx + halfCell, wy + halfCell, z),
+    projectWorld(wx - halfCell, wy + halfCell, z),
+  ];
+
+  // 柱顶格：细描边 + 极淡填充，表示"这一列被选中"。
+  tracePolygon(points);
+  ctx.fillStyle = rgba(colors.rgb, 0.07);
+  ctx.fill();
+  ctx.strokeStyle = rgba(colors.rgb, hovered ? 0.92 : 0.55);
+  ctx.lineWidth = 1.3;
+  if (!hovered) ctx.setLineDash([5, 4]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  if (full) {
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    ctx.lineTo(points[2].x, points[2].y);
+    ctx.moveTo(points[1].x, points[1].y);
+    ctx.lineTo(points[3].x, points[3].y);
+    ctx.strokeStyle = rgba(colors.rgb, 0.75);
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    return;
+  }
+
+  // 只有轮到人类操作时才显示落点。
+  if (!isHumanTurn()) return;
+}
+
+/**
+ * 落点标记：在"下一枚棋子会落到的那个格"画一个虚线方格。
+ *
+ * 画在棋子之前，格子下面的棋子会自然遮住多余的部分；
+ * 它同时也是当前立柱的底面，和柱子的四条竖线接在一起。
+ */
+function drawLandingMarker() {
+  if (state.gameOver) return;
+  const active = getActiveColumn();
+  if (!active) return;
+  if (columnIsFull(active.x, active.y) || !isHumanTurn()) return;
+
+  const colors = playerPalette(state.currentPlayer);
+  const halfCell = CONFIG.CELL * 0.5;
+  const wx = cxw(active.x);
+  const wy = cyw(active.y);
+  const dropZ = Math.max(0, getDropZ(state.board, active.x, active.y));
+  const z = dropZ * CONFIG.LAYER + 0.004;
+  const quad = [
+    projectWorld(wx - halfCell, wy - halfCell, z),
+    projectWorld(wx + halfCell, wy - halfCell, z),
+    projectWorld(wx + halfCell, wy + halfCell, z),
+    projectWorld(wx - halfCell, wy + halfCell, z),
+  ];
+
+  ctx.save();
+  tracePolygon(quad);
+  ctx.fillStyle = rgba(colors.rgb, 0.07);
+  ctx.fill();
+  ctx.setLineDash([3, 4]);
+  ctx.strokeStyle = rgba(colors.rgb, 0.5);
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** 最后一手：一圈静止的细环，方便快速定位。 */
+function drawLastMove() {
+  if (!state.history.length || state.gameOver || state.animating) return;
+  const last = state.history[state.history.length - 1];
+  if (!last) return;
+
+  const p = project3DTo2D(last.x, last.y, last.z);
+  if (p.depth <= 0.02) return;
+
+  const colors = playerPalette(last.player);
+  const radius = CONFIG.PIECE_RADIUS * state.view.scale / p.depth;
+
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, radius * 1.1, 0, TAU);
+  ctx.strokeStyle = rgba(colors.rgb, 0.55);
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+/** 每帧渲染入口。 */
+export function render(now) {
+  const w = state.view.width;
+  const h = state.view.height;
+  const dpr = state.view.dpr;
+  if (w < 2 || h < 2) return;
+
+  updateProjection();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  drawAmbient();
+  drawFloor();
+  drawCubeEdges();
+  drawAxisLabels();
+  drawColumnGuides();
+  drawCellDots();
+  drawLandingMarker();
+  drawSceneObjects(now);
+  drawLastMove(now);
+  drawWinningHighlight();
+  drawActiveOverlay();
+}

@@ -25,6 +25,9 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/package.json ./package.json
 COPY public ./public
+# 运行时要把引擎打成 ESM 下发给浏览器（src/engine-bundle.ts）。
+# 带上源码，线上与开发 / 测试走同一个入口；缺了它就只能退回 dist 的 CJS 产物。
+COPY --from=builder /app/src/engine ./src/engine
 
 EXPOSE 3000
 USER node

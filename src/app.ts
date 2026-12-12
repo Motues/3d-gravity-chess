@@ -62,7 +62,9 @@ export function createGameServer(options: GameServerOptions = {}): GameServer {
   try {
     const bundle = buildEngineBundle();
     engineCode = bundle.code;
-    console.log(`AI engine bundle: ${bundle.bytes} B`);
+    console.log(
+      `AI engine bundle: ${bundle.bytes} B (${path.relative(process.cwd(), bundle.entry) || bundle.entry})`,
+    );
   } catch (error) {
     console.error('AI engine bundle failed (frontend falls back to greedy):', error);
   }

@@ -16,6 +16,7 @@ let workerFailed = false;
 let sequence = 0;
 const pending = new Map();
 let enginePromise = null;
+let warnedFallback = false;
 
 function ensureWorker() {
   if (worker || workerFailed) return worker;
@@ -33,7 +34,8 @@ function ensureWorker() {
       window.clearTimeout(entry.timer);
       entry.resolve(event.data.move || null);
     };
-    worker.onerror = () => {
+    worker.onerror = (event) => {
+      console.warn("[ai] Worker 启动失败，改用主线程计算：", event?.message || "未知错误");
       workerFailed = true;
       worker = null;
       for (const entry of pending.values()) {
@@ -133,12 +135,20 @@ export async function chooseColumn() {
 
   // Worker 不可用：退回主线程（可能短暂卡顿）。
   const engine = await loadEngine();
-  if (engine && typeof engine.computeMove === "function") {
+  // 引擎模块可能是「源码打成的命名导出」，也可能只有 default（旧版 CJS 打包），两种都认。
+  const computeMove = engine ? engine.computeMove ?? engine.default?.computeMove : null;
+  if (typeof computeMove === "function") {
     try {
-      return engine.computeMove(payload);
+      return computeMove(payload);
     } catch (error) {
+      console.warn("[ai] 主线程引擎计算失败，使用兜底应手：", error);
       return fallbackMove();
     }
+  }
+
+  if (!warnedFallback) {
+    warnedFallback = true;
+    console.warn("[ai] 引擎模块不可用（缺少 computeMove），已退回兜底应手，棋力会明显下降");
   }
   return fallbackMove();
 }

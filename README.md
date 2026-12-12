@@ -90,15 +90,15 @@ location / {
 ```bash
 # 1. 先把版本号写进 package.json（tag 必须与它一致，CI 会校验）
 # 2. 提交后打 tag 并推送
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 ```
 
 推送 tag 后两个 workflow 并行跑（见 `.github/workflows/`）：
 
 | 工作流 | 触发 | 做什么 |
 | --- | --- | --- |
-| `Docker Build and Publish` | `v` 开头的 tag | 先跑 `pnpm typecheck` + `pnpm test`，通过后构建镜像推到 GHCR `ghcr.io/motues/3d-gravity-chess`（配了 Docker Hub 凭据时再推一份 `motues/3d-gravity-chess`），标签为 `0.1.1`、`0.1`、`v0.1.1`，正式版另加 `latest` |
+| `Docker Build and Publish` | `v` 开头的 tag | 先跑 `pnpm typecheck` + `pnpm test`，通过后构建镜像推到 GHCR `ghcr.io/motues/3d-gravity-chess`（配了 Docker Hub 凭据时再推一份 `motues/3d-gravity-chess`），标签为 `0.1.2`、`0.1`、`v0.1.2`，正式版另加 `latest` |
 | `Release` | `v` 开头的 tag | 用该 tag 建 GitHub Release，附自动生成的变更记录与拉取命令 |
 
 测试不过就不会出镜像；tag 与 `package.json` 的 `version` 不一致也会在第一步失败，避免发布版本号对不上的镜像。

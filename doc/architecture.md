@@ -59,6 +59,8 @@ server ─→ app ─→ online ─→ rooms ─→ game
 
 引擎源码只有一份：`src/engine/`（TypeScript，平台无关）。服务端 `src/ai.ts` 直接调用它；浏览器侧由 `src/engine-bundle.ts` 在**启动时**用 esbuild 把整个目录 bundle 成单个 ESM，结果常驻内存、由 `/js/ai-engine.mjs` 下发。仓库里没有构建产物，`pnpm dev` 改引擎会自动重新生成，服务端与人机对战也就不会各自漂移。
 
+bundle 入口优先取 `src/engine/index.ts`（运行镜像里也拷了一份源码），只有拿不到源码时才退回 tsc 产物 `dist/engine/index.js`。这条优先级不能反：`dist` 是 CommonJS，esbuild 以 ESM 格式打 CJS 入口只会给一个 `export default`，前端 `import { computeMove }` 会链接失败，Worker 静默退到贪心兜底——2026-12-12 的 v0.1.1 线上人机对战就是这个症状（本机 `pnpm dev` 走源码，所以看起来正常）。因此 CJS 入口统一套一层只做再导出的 ESM 门面，并且 `test/engine-bundle.test.ts` 会分别守住这两条入口。排查同类问题最快的办法：看启动日志的 `AI engine bundle: <字节> (<入口>)`，以及浏览器控制台有没有 `[ai]` 开头的告警。
+
 | 模块 | 职责 |
 | --- | --- |
 | `geometry.ts` | 13 方向 → 直线 → 长度 `win` 的窗口；每格所属窗口用 CSR 压缩存好，之后所有模块都不必再关心方向 |

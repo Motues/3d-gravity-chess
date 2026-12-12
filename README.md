@@ -108,7 +108,7 @@ docker run -d --name gravity-chess -p 3000:3000 -e PORT=3000 \
   ghcr.io/motues/3d-gravity-chess:latest
 ```
 
-- 仓库是私有的，所以 GHCR 里的包默认也是私有：拉取前 `docker login ghcr.io -u <用户名> -p <PAT>`，或在包的设置里改成 public。
+- 仓库是公开的，GHCR 里的包也是公开的，匿名即可拉取；如果之后把包改成私有，拉取前要先 `docker login ghcr.io -u <用户名> -p <PAT>`。
 - 升级镜像后容器重启会清空房间与比分（状态只在内存里），建议挑空闲时段发布。
 - `/healthz` 返回 `version`，即镜像构建时 `package.json` 的版本；也可用 `APP_VERSION` 覆盖。
 

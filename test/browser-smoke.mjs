@@ -87,6 +87,12 @@ try {
   check("默认棋盘是 5 × 5 × 5 · 四子", (await local.textContent("#boardBadge")).includes("四子"));
   check("初始回合是红方", (await local.textContent("#turnName")).trim() === "红方");
   check("默认选中双人同屏", (await local.getAttribute('#segMode button[data-mode="local"]', "aria-pressed")) === "true");
+  await local.waitForFunction(
+    () => /在线 \d+/.test(document.getElementById("onlineBadge").textContent),
+    null,
+    { timeout: 5000 },
+  );
+  check("顶栏显示实时在线人数", /在线 \d+/.test((await local.textContent("#onlineBadge")).trim()));
   check("分层小图 5 层", (await local.locator("#stripTrack .layer").count()) === 5);
   check(
     "每层 5 × 5",

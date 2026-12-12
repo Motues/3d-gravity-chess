@@ -25,6 +25,7 @@ import {
 } from "./local.mjs";
 import {
   cancelMatch,
+  connectPresence,
   createRoom,
   enterOnline,
   findMatch,
@@ -246,6 +247,9 @@ function init() {
   setupInput();
   setupResize();
   resizeCanvas();
+
+  // 页面加载即连上服务端：顶栏在线人数要实时，不能等用户切到联机模式。
+  connectPresence();
 
   // 刷新页面时如果还留着联机会话，直接回到房间（服务端有 2 分钟重连窗口）。
   if (hasSavedSession()) {

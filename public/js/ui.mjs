@@ -292,7 +292,16 @@ function updateViewControls() {
   ui.gridToggleBtn.textContent = state.cleanView ? "显示格线" : "隐藏格线";
   ui.gridToggleBtn.title = state.cleanView
     ? "恢复格线、柱顶边框与格心点"
-    : "只留底面棋盘与棋子";
+    : "只留底面棋盘、坐标与棋子";
+}
+
+/** 顶栏在线人数徽标：没连上服务器时显示「—」，而不是一个假数字。 */
+export function updateOnlineBadge() {
+  const known = state.online.onlineKnown;
+  const count = state.online.onlineCount;
+  ui.onlineBadge.textContent = known ? `在线 ${count}` : "在线 —";
+  ui.onlineBadge.title = known ? `当前在线 ${count} 人` : "正在获取在线人数…";
+  ui.onlineBadge.classList.toggle("is-off", !known);
 }
 
 function updateButtons() {
@@ -340,6 +349,7 @@ export function updateUI() {
   for (const button of ui.segFirst.querySelectorAll("button")) button.disabled = isOnline;
 
   updateOnlinePanel();
+  updateOnlineBadge();
   updateScores();
   updateRules();
   updateButtons();

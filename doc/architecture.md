@@ -16,12 +16,14 @@ server ─→ app ─→ online ─→ rooms ─→ game
 
 - `src/server.ts` —— 入口：读配置、监听端口、优雅退出。只做装配。
 - `src/app.ts` —— Hono 应用、静态资源、压缩中间件、引擎模块下发、socket.io 实例。导出 `createGameServer()`，测试里可以用随机端口起完整实例。
-- `src/online.ts` —— socket.io 协议：建房 / 加入 / 重连 / 落子 / 再来一局 / 尺寸变更 / 断线 / 每步限时与代下 / 超时回收。只依赖 rooms、ai 与 matchmaking，不直接改棋盘数据。
+- `src/online.ts` —— socket.io 协议：建房 / 加入 / 重连 / 落子 / 再来一局 / 尺寸变更 / 断线 / 每步限时与代下 / 超时回收 / 在线人数；建房前查一次限流。只依赖 rooms、ai、matchmaking、client-ip 与 ratelimit，不直接改棋盘数据。
 - `src/rooms.ts` —— 房间注册表与对局状态机：玩家席位、令牌、轮次、比分、快照、离开与回收。不 import socket。
 - `src/ai.ts` —— 服务端代下的薄封装，直接转调 `src/engine`，给「每步限时」兜底。
 - `src/engine/` —— AI 引擎（见下文「AI 引擎」），平台无关、不碰 DOM / Node API，服务端与浏览器共用同一份源码。
 - `src/game.ts` —— 纯棋规：13 方向连珠、落点高度、满盘判定；5 × 5 × 5 连四，6 × 6 × 6 连五。无副作用，可单测。
 - `src/matchmaking.ts` —— 随机匹配队列，只负责把两个等待中的 socket 配到一起（顺带带上各自选的每步限时）。
+- `src/ratelimit.ts` —— 按 IP 的滚动窗口建房限流（纯内存、可注入配置，单测覆盖窗口滑动与清理）。
+- `src/client-ip.ts` —— 从握手信息取客户端 IP：默认只认 TCP 对端地址，`TRUST_PROXY=1` 时才读 `X-Forwarded-For` / `X-Real-IP`。
 - `src/config.ts` —— 环境变量收敛与合法值校验（尺寸只接受 5 / 6、房间号 6 位数字、限时 0 或 1 秒 ~ 10 分钟）。
 - `src/minify.ts` —— 前端资源压缩与命中缓存后的直接响应。
 
@@ -51,7 +53,7 @@ server ─→ app ─→ online ─→ rooms ─→ game
 | `input.mjs` | 指针拖拽 / 滚轮 / 点击 / 键盘 |
 | `view.mjs` | Canvas 尺寸与 DPR |
 
-依赖方向：`main → (local|online|input) → flow/ui → state/board → config`，`render` 只读 state。`online.mjs` 里的 socket.io 客户端是动态 `import()` 的，本地双人 / 人机完全不依赖联机脚本；`ai.mjs` 用 `new Worker(...)` 加载 `ai-worker.mjs`，Worker 不可用时才退回主线程，两条路都从 `/js/ai-engine.mjs` 取引擎，取不到时还有一份极简兜底应手。
+依赖方向：`main → (local|online|input) → flow/ui → state/board → config`，`render` 只读 state。`online.mjs` 里的 socket.io 客户端仍是动态 `import()`，但页面加载时就会调 `connectPresence()` 建立一条连接——顶栏的实时在线人数要求「打开页面即在线」；本地双人 / 人机只是不进入房间，联机组件加载失败时页面其余功能照常可用。`ai.mjs` 用 `new Worker(...)` 加载 `ai-worker.mjs`，Worker 不可用时才退回主线程，两条路都从 `/js/ai-engine.mjs` 取引擎，取不到时还有一份极简兜底应手。
 
 ## AI 引擎
 
@@ -79,7 +81,9 @@ server ─→ app ─→ online ─→ rooms ─→ game
 
 `drawAxisLabels()` 在底面外侧画坐标系：列字母 A.. 与行号 1..N 各贴一条边，边由相机基向量 `basis.w` 的正负决定——始终落在镜头最近的两条边上，所以拖动旋转后编号仍然在棋盘下方朝向观察者。`projection.mjs` 的自适应留白相应从 12–28 px 加到 22–50 px，保证编号不被画布裁掉。
 
-顶栏右侧的「隐藏格线 / 显示格线」切的是 `state.cleanView`：打开后 `drawFloor()` 只画底面玻璃与棋盘格明暗，`drawLayerGrid / drawAxisLabels / drawColumnGuides / drawTopRim / drawCellDots` 直接返回，画面只剩底面与棋子；悬停光柱、落点预览、最后一手与获胜高亮属于操作反馈，仍然保留。
+顶栏右侧的「隐藏格线 / 显示格线」切的是 `state.cleanView`：打开后 `drawFloor()` 只画底面玻璃与棋盘格明暗，`drawCubeEdges / drawColumnGuides / drawCellDots` 直接返回；**底面行列编号 `drawAxisLabels()` 保留**——格线可以藏，读盘坐标不能没有——画面只剩底面、坐标与棋子；悬停光柱、落点预览、最后一手与获胜高亮属于操作反馈，仍然保留。
+
+棋子高度统一走 `pieceZ(z) = z * LAYER + PIECE_RADIUS`：最底层球底正好落在 z = 0 的棋盘表面，往上按层距堆叠。`projection.mjs` 的 `project3DTo2D()`、落子动画终点、格心确认点共用同一个公式，所以最后一手环、获胜高亮与棋子不会错位。
 
 ## 分层视图（底部小图）
 
@@ -127,6 +131,13 @@ create ─→ waiting ─(第二人加入)─→ playing ─(连珠 / 满盘)─
 - 客户端 socket 重连后自动 `room:resume {code, token}`；同一令牌的新连接会顶掉旧连接，避免一人占两个 socket。
 - 双方都离线超过保留期，或房间长时间无操作，`sweepRooms()` 回收房间。
 
+## 在线人数与建房限流
+
+- 在线人数 = `io.sockets.sockets.size`（所有已连接客户端，含还没进房间的访客）。新连接立即收到一份 `presence`，进出变化 200 ms 节流后广播；`presence:get` 供连接 / 重连后立刻同步。`/healthz` 也带 `online` 字段。
+- 建房限流只拦两处：`room:create` 与「真正配对的 `match:join`」。`RoomRateLimiter` 是滚动窗口：同一 IP 在 `ROOM_RATE_WINDOW_MS` 内最多 `ROOM_RATE_MAX` 次，超限回 `rate-limited` + `retryAfterMs / limit / windowMs`；`room:create` 建房即扣，`match:join` 只在配对成功时扣（排队不扣），额度用完后两者都会被拒绝；加入别人的房间不消耗额度，被限流也不会被踢出当前房间。
+- IP 由 `client-ip.ts` 解析：默认取 TCP 对端地址（IPv4-mapped IPv6 会归一成 IPv4），`TRUST_PROXY=1` 时才读 `X-Forwarded-For` 的第一个合法地址，再退回 `X-Real-IP`；不在反代后面却开启会接受可伪造的 IP，所以默认关闭。
+- 限流表由房间清扫器每 10 秒 `sweep()` 一次，并设 2 万条 IP 上限；计数只在内存里，重启即清空，多实例各算各的。
+
 ## 静态资源与缓存
 
 - `public/**` 由 `serveStatic` 托管；前面挂一层中间件，给 `.html / .js / .mjs / .css / .json / .txt / .svg` 加 `Cache-Control: no-cache`。
@@ -151,6 +162,7 @@ create ─→ waiting ─(第二人加入)─→ playing ─(连珠 / 满盘)─
 - `test/game.test.ts`：落子高度、轴向 / 面对角线 / 体对角线四连、6³ 五连、三连误判、满盘、深拷贝。
 - `test/ai.test.ts`：代下 AI 的一步成线、封堵、6³ 五连补齐、空盘合法落点、满盘返回 null。
 - `test/rooms.test.ts`：加入与满员、轮次校验、越界 / 满列、四连与五连终局记分、换先手、快照按查看者区分、离开与解散、每步限时字段。
-- `test/server.test.ts`：起真实 HTTP + socket.io 实例，覆盖静态资源、建房 → 加入 → 落子判胜 → 再来一局、断线重连（含计时暂停与恢复）、随机匹配、非法房间号、超时 AI 代下、对手离开后房间保留并在双方离开后解散。
+- `test/ratelimit.test.ts`：滚动窗口放行 / 拒绝 / 过期恢复、peek 不消耗额度、关闭限流、过期清理，以及客户端 IP 解析（IPv4-mapped、代理头信任开关、非法头回退）。
+- `test/server.test.ts`：起真实 HTTP + socket.io 实例，覆盖静态资源、实时在线人数、按 IP 建房限流、建房 → 加入 → 落子判胜 → 再来一局、断线重连（含计时暂停与恢复）、随机匹配、非法房间号、超时 AI 代下、对手离开后房间保留并在双方离开后解散。
 
-浏览器侧另做过一次真实 Chrome 冒烟（两种棋盘模式、5³ 四连 / 6³ 五连判胜、分层视图落子、两个页面联机落子同步、刷新重连、人机应手、净屏开关、每步限时与对手在线状态、窄屏布局），共 48 条断言，截图见 `doc/images/`。
+浏览器侧另做过一次真实 Chrome 冒烟（两种棋盘模式、5³ 四连 / 6³ 五连判胜、分层视图落子、实时在线人数、两个页面联机落子同步、刷新重连、人机应手、净屏开关、每步限时与对手在线状态、窄屏布局），共 49 条断言，截图见 `doc/images/`。

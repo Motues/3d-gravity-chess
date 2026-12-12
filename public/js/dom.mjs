@@ -27,6 +27,7 @@ export const ui = {
 
   modeBadge: byId("modeBadge"),
   boardBadge: byId("boardBadge"),
+  onlineBadge: byId("onlineBadge"),
   modeHint: byId("modeHint"),
 
   segMode: byId("segMode"),

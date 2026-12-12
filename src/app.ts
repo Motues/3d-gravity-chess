@@ -15,6 +15,7 @@ import { buildEngineBundle } from './engine-bundle';
 import { config } from './config';
 import { describeMinify, minifyPublicAssets, serveMinified, type MinifyResult } from './minify';
 import { registerOnline } from './online';
+import type { RoomRateLimitOptions } from './ratelimit';
 import { roomCount } from './rooms';
 
 export interface GameServer {
@@ -26,7 +27,15 @@ export interface GameServer {
   close(): Promise<void>;
 }
 
-export function createGameServer(): GameServer {
+export interface GameServerOptions {
+  /**
+   * 覆盖建房限流（测试用）：默认读 ROOM_RATE_MAX / ROOM_RATE_WINDOW_MS。
+   * 传 { max: 0 } 可关闭，端到端测试里同一 IP 会反复建房。
+   */
+  roomRateLimit?: Partial<RoomRateLimitOptions>;
+}
+
+export function createGameServer(options: GameServerOptions = {}): GameServer {
   const app = new Hono();
   const publicDir = path.join(__dirname, '..', 'public');
 
@@ -66,15 +75,6 @@ export function createGameServer(): GameServer {
 
   app.use('*', serveStatic({ root: publicDir }));
 
-  app.get('/healthz', (c) =>
-    c.json({
-      ok: true,
-      rooms: roomCount(),
-      uptime: Math.round(process.uptime()),
-      version: config.version,
-    }),
-  );
-
   // createAdaptorServer 的返回类型是 http1 / http2 联合类型；
   // 这里显式传入 http.createServer，所以实际就是 http.Server。
   const httpServer = createAdaptorServer({
@@ -87,7 +87,18 @@ export function createGameServer(): GameServer {
     maxHttpBufferSize: 256 * 1024,
   });
 
-  const sweeper = registerOnline(io);
+  // 健康检查里带上在线人数与房间数，运维不必再连 socket 才能看到负载。
+  app.get('/healthz', (c) =>
+    c.json({
+      ok: true,
+      rooms: roomCount(),
+      online: io.sockets.sockets.size,
+      uptime: Math.round(process.uptime()),
+      version: config.version,
+    }),
+  );
+
+  const sweeper = registerOnline(io, { roomRateLimit: options.roomRateLimit });
 
   // 启动时压一遍前端资源，不阻塞监听；压完之前的请求自动回落到源码。
   void (async () => {

@@ -161,6 +161,25 @@ header.topbar {
 }
 .badge + .badge { border-left: 1px solid var(--hairline); }
 
+/* 在线人数：一个很小的状态点，数字变化不抢棋盘焦点 */
+.badge-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+}
+.badge-live::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--online);
+  box-shadow: 0 0 0 3px rgba(123, 163, 125, 0.12);
+  transition: background 0.12s ease;
+}
+.badge-live.is-off { color: var(--text-3); }
+.badge-live.is-off::before { background: var(--text-3); box-shadow: none; }
+
 /* ---------- 主布局 ---------- */
 .layout {
   flex: 1 1 auto;

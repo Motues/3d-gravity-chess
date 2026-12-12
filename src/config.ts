@@ -8,6 +8,9 @@
  * RESUME_GRACE_MS      断线后房间保留时长，期间可用令牌重连
  * ROOM_IDLE_MS         房间无操作回收时长
  * MAX_ROOMS            同时存在的房间上限（防止内存被打爆）
+ * ROOM_RATE_MAX        每个 IP 在窗口内最多创建的房间数（0 表示关闭限流）
+ * ROOM_RATE_WINDOW_MS  限流滚动窗口长度（毫秒）
+ * TRUST_PROXY          放在 Nginx / Caddy 后时设为 1，才信任 X-Forwarded-For / X-Real-IP
  *
  * 棋盘只开放两种规格：
  *   5 × 5 × 5 —— 四子连珠
@@ -67,6 +70,10 @@ export const config = {
   resumeGraceMs: Math.max(10_000, readInt(process.env.RESUME_GRACE_MS, 120_000)),
   roomIdleMs: Math.max(60_000, readInt(process.env.ROOM_IDLE_MS, 30 * 60_000)),
   maxRooms: Math.max(1, readInt(process.env.MAX_ROOMS, 2000)),
+  /** 默认每 IP 10 分钟最多 5 个房间；0 关闭限流。 */
+  roomRateMax: Math.max(0, readInt(process.env.ROOM_RATE_MAX, 5)),
+  roomRateWindowMs: Math.max(1_000, readInt(process.env.ROOM_RATE_WINDOW_MS, 10 * 60_000)),
+  trustProxy: /^(1|true|yes|on)$/i.test((process.env.TRUST_PROXY ?? '').trim()),
 } as const;
 
 /** 把客户端传来的边长收敛成合法值；不合法返回 null。 */

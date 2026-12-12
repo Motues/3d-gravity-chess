@@ -11,6 +11,7 @@
  *   match:cancel                        ack { ok }
  *   game:drop    { x, y }               ack { ok, reason? }
  *   game:rematch                        ack { ok, reason? }
+ *   presence:get                        ack { online }          （当前在线人数）
  *
  * 服务端 → 客户端
  *   room:state   RoomSnapshot           （加入 / 重连 / 重开 / 尺寸变更 / 对手上下线 / 离房）
@@ -18,16 +19,22 @@
  *                  scores, nextFirst, auto, turnRemainingMs }
  *   room:notice  { type, message }      轻提示（对手加入 / 离线 / 离开 / 超时 AI 代下 / 房间解散）
  *   match:timeout                       排队超时
+ *   presence     { online }             在线人数变化（进出连接，节流后广播）
  *
  * 每步限时：服务端持有回合计时器，超时用 src/ai.ts 代当前回合方落子并广播；
  * 任一方掉线时暂停计时，重连后重新计时。
+ *
+ * 建房限流：同一 IP 在 ROOM_RATE_WINDOW_MS 内最多创建 ROOM_RATE_MAX 个房间，
+ * 超限返回 reason: 'rate-limited' 与 retryAfterMs / limit / windowMs。
  */
 
 import type { Server, Socket } from 'socket.io';
 import { chooseAutoMove } from './ai';
+import { clientIpFromHandshake } from './client-ip';
 import { config, normalizeMoveTimeout, normalizeRoomCode, normalizeSize } from './config';
 import { otherPlayer, type Player } from './game';
 import { enqueue, removeSocket, takePartner } from './matchmaking';
+import { RoomRateLimiter, type RateLimitDecision, type RoomRateLimitOptions } from './ratelimit';
 import {
   applyDrop,
   bindPlayerSocket,
@@ -61,19 +68,33 @@ interface RoomAck {
   ok: boolean;
   reason?: string;
   room?: RoomSnapshot;
+  /** 被限流时还要等多久（毫秒）。 */
+  retryAfterMs?: number;
+  /** 限流规则快照：窗口内最多几个 / 窗口多长。 */
+  limit?: number;
+  windowMs?: number;
 }
 
-interface MatchAck {
-  ok: boolean;
+interface MatchAck extends RoomAck {
   status?: 'queued' | 'matched';
-  reason?: string;
-  room?: RoomSnapshot;
 }
 
 interface SimpleAck {
   ok: boolean;
   reason?: string;
 }
+
+interface PresenceAck {
+  online: number;
+}
+
+export interface OnlineOptions {
+  /** 覆盖建房限流（测试用）；不传则用 config 里的环境变量值。 */
+  roomRateLimit?: Partial<RoomRateLimitOptions>;
+}
+
+/** 在线人数变化广播的最小间隔：连接抖动时不至于刷屏。 */
+const PRESENCE_DEBOUNCE_MS = 200;
 
 const channel = (code: string) => `room:${code}`;
 
@@ -86,11 +107,50 @@ function payloadOf(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
-export function registerOnline(io: Server): NodeJS.Timeout {
+export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.Timeout {
   const matchTimers = new Map<string, NodeJS.Timeout>();
   const turnTimers = new Map<string, NodeJS.Timeout>();
+  const rateLimiter = new RoomRateLimiter({
+    max: options.roomRateLimit?.max ?? config.roomRateMax,
+    windowMs: options.roomRateLimit?.windowMs ?? config.roomRateWindowMs,
+  });
 
   const PLAYER_LABEL: Record<Player, string> = { 1: '红方', 2: '青方' };
+
+  /** 当前在线人数：所有已连接的 socket（含本地 / 人机模式打开页面的访客）。 */
+  function presencePayload(): PresenceAck {
+    return { online: io.sockets.sockets.size };
+  }
+
+  let presenceTimer: NodeJS.Timeout | null = null;
+
+  /** 节流广播在线人数；新连接自己会立刻收到一份，不依赖这次广播。 */
+  function schedulePresenceBroadcast(): void {
+    if (presenceTimer) return;
+    presenceTimer = setTimeout(() => {
+      presenceTimer = null;
+      io.emit('presence', presencePayload());
+    }, PRESENCE_DEBOUNCE_MS);
+    presenceTimer.unref();
+  }
+
+  function limitedAck(decision: RateLimitDecision): RoomAck {
+    return {
+      ok: false,
+      reason: 'rate-limited',
+      retryAfterMs: Math.max(1, Math.ceil(decision.retryAfterMs)),
+      limit: decision.limit,
+      windowMs: decision.windowMs,
+    };
+  }
+
+  function rateLimitKey(socket: Socket): string {
+    return clientIpFromHandshake(
+      socket.handshake.headers,
+      socket.handshake.address,
+      config.trustProxy,
+    );
+  }
 
   function clearMatchTimer(socketId: string): void {
     const timer = matchTimers.get(socketId);
@@ -298,6 +358,14 @@ export function registerOnline(io: Server): NodeJS.Timeout {
   }
 
   io.on('connection', (socket) => {
+    // 在线人数：新连接先拿到当前值，再节流广播给所有人。
+    socket.emit('presence', presencePayload());
+    schedulePresenceBroadcast();
+
+    socket.on('presence:get', (_rawPayload: unknown, rawAck: unknown) => {
+      ackOf<PresenceAck>(rawAck)(presencePayload());
+    });
+
     socket.on('room:create', (rawPayload: unknown, rawAck: unknown) => {
       const reply = ackOf<RoomAck>(rawAck);
       const payload = payloadOf(rawPayload);
@@ -306,6 +374,13 @@ export function registerOnline(io: Server): NodeJS.Timeout {
 
       if (!canCreateRoom()) {
         reply({ ok: false, reason: 'server-full' });
+        return;
+      }
+
+      // 限流只拦建房，不影响加入别人的房间；对已超限的人也不会先把他踢出当前房间。
+      const rate = rateLimiter.take(rateLimitKey(socket));
+      if (!rate.allowed) {
+        reply(limitedAck(rate));
         return;
       }
 
@@ -445,6 +520,14 @@ export function registerOnline(io: Server): NodeJS.Timeout {
       const size = normalizeSize(payload.size) ?? config.defaultSize;
       const moveTimeoutMs = normalizeMoveTimeout(payload.moveTimeoutMs);
 
+      // 先看额度，再动当前房间：被限流时不要把用户从原来的房间里踢出来。
+      const rateKey = rateLimitKey(socket);
+      const peeked = rateLimiter.peek(rateKey);
+      if (!peeked.allowed) {
+        reply(limitedAck(peeked));
+        return;
+      }
+
       leaveCurrentRoom(socket);
       clearMatchTimer(socket.id);
       removeSocket(socket.id);
@@ -468,6 +551,15 @@ export function registerOnline(io: Server): NodeJS.Timeout {
         timer.unref();
         matchTimers.set(socket.id, timer);
         reply({ ok: true, status: 'queued' });
+        return;
+      }
+
+      // 配对成功才算「创建了房间」，这里才真正扣额度。
+      // peek 与 take 之间没有 await，正常不会失败；万一失败就把对手放回队列。
+      const charged = rateLimiter.take(rateKey);
+      if (!charged.allowed) {
+        enqueue(partner.socketId, partner.size, partner.moveTimeoutMs);
+        reply(limitedAck(charged));
         return;
       }
 
@@ -580,6 +672,7 @@ export function registerOnline(io: Server): NodeJS.Timeout {
     socket.on('disconnect', () => {
       removeSocket(socket.id);
       clearMatchTimer(socket.id);
+      schedulePresenceBroadcast();
 
       const room = roomOfSocket(socket.id);
       if (!room) return;
@@ -601,7 +694,9 @@ export function registerOnline(io: Server): NodeJS.Timeout {
   });
 
   const sweeper = setInterval(() => {
-    for (const { room, attached } of sweepRooms(Date.now())) {
+    const now = Date.now();
+    rateLimiter.sweep(now);
+    for (const { room, attached } of sweepRooms(now)) {
       clearTurnTimer(room);
       for (const player of attached) {
         if (!player.socketId) continue;

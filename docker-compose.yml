@@ -13,6 +13,11 @@ services:
       # 断线后保留房间 2 分钟；房间 30 分钟无操作回收
       RESUME_GRACE_MS: "120000"
       ROOM_IDLE_MS: "1800000"
+      # 同一 IP 10 分钟最多创建 5 个房间（0 关闭限流）
+      ROOM_RATE_MAX: "5"
+      ROOM_RATE_WINDOW_MS: "600000"
+      # 放在 Nginx / Caddy 等反代后面时改成 "1"，否则限流会把所有人算成反代地址
+      TRUST_PROXY: "0"
     restart: unless-stopped
     healthcheck:
       test:

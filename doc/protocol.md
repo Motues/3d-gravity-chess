@@ -16,10 +16,13 @@
 | `match:cancel` | `{}` | `{ ok }` | 取消排队 |
 | `game:drop` | `{ x: number, y: number }` | `{ ok, reason? }` | 落子请求；服务端校验后广播 `game:move` |
 | `game:rematch` | `{}` | `{ ok, reason? }` | 投票再来一局；双方都投后自动重开 |
+| `presence:get` | `{}` | `{ online: number }` | 查询当前在线人数（连接 / 重连后同步一次） |
 
 `moveTimeoutMs` 只接受 `0`（不限时）或 1 秒 ~ 10 分钟，非法值退回服务端默认值 `MOVE_TIMEOUT_MS`（默认 30 秒）；房主的选择对整间房生效，随机匹配沿用先排队那位的选择。
 
-`reason` 取值：`invalid-code`、`not-found`、`full`、`invalid-size`、`server-full`、`server-error`、`expired`、`no-room`、`not-host`、`playing`、`unchanged`、`not-finished`、`waiting`、`turn`、`opponent-offline`、`opponent-left`、`not-playing`、`out-of-range`。
+`reason` 取值：`invalid-code`、`not-found`、`full`、`invalid-size`、`server-full`、`server-error`、`expired`、`no-room`、`not-host`、`playing`、`unchanged`、`not-finished`、`waiting`、`rate-limited`、`turn`、`opponent-offline`、`opponent-left`、`not-playing`、`out-of-range`。
+
+`room:create` / `match:join` 被限流时返回 `{ ok: false, reason: 'rate-limited', retryAfterMs, limit, windowMs }`：`retryAfterMs` 是还要等多久，`limit` / `windowMs` 是当前规则（默认 5 个 / 10 分钟），客户端据此提示具体等待时间。
 
 ## 服务端 → 客户端
 
@@ -91,6 +94,23 @@
 ### `match:timeout`
 
 排队超过 `MATCH_TIMEOUT_MS` 后下发，客户端回到大厅并提示「没有匹配到对手」。
+
+### `presence`
+
+在线人数变化（有人连接 / 断开），服务端节流后广播给所有连接：
+
+```ts
+{ online: number }   // 当前已连接的 socket 数
+```
+
+客户端打开页面即建立连接并显示这个数字，因此本地双人 / 人机模式的访客也计入；`presence:get` 用于连接 / 重连后立刻取一次当前值，不必等下一次广播。
+
+## 建房限流
+
+- 同一 IP 在 `ROOM_RATE_WINDOW_MS`（默认 10 分钟）内最多创建 `ROOM_RATE_MAX`（默认 5）个房间。`room:create` 建房时扣一次；`match:join` 只在配对成功、真正建房时扣一次，排队本身不扣；加入别人的房间不消耗额度。
+- 额度用完后 `room:create` 与 `match:join` 都会被拒绝（返回 `rate-limited`），客户端提示「开房太频繁（每 10 分钟最多 5 个房间），请 X 后再试」；已经在房间里的人不会被踢出去。
+- IP 取 TCP 对端地址；放在 Nginx / Caddy 后面时需要设 `TRUST_PROXY=1`，才会读 `X-Forwarded-For` / `X-Real-IP`。默认不信任这些头，避免客户端伪造 IP 绕过限流。
+- 计数只在内存里，重启即清空；多实例部署时各进程独立计数。
 
 ## 每步限时与 AI 代下
 

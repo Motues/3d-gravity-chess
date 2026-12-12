@@ -15,7 +15,7 @@ import { CONFIG, clamp, BOARD_MODES, MOVE_LIMITS, winLengthFor } from "./config.
 import { boardFromGrid, createBoard } from "./board.mjs";
 import { invalidate, state } from "./state.mjs";
 import { startDropAnimation } from "./flow.mjs";
-import { hideResultCard, showResultCard, showToast, updateUI } from "./ui.mjs";
+import { hideResultCard, showResultCard, showToast, updateOnlineBadge, updateUI } from "./ui.mjs";
 
 const SESSION_KEY = "gravity4.session.v1";
 const SOCKET_URL = "/socket.io/socket.io.esm.min.js";
@@ -59,6 +59,42 @@ export function hasSavedSession() {
   return readSession() !== null;
 }
 
+/**
+ * 页面加载即连上服务端，用于顶栏的实时在线人数。
+ *
+ * 本地双人 / 人机模式不依赖联机房间；进入联机模式时复用同一条连接，
+ * 不会因为「只想看在线人数」而多开 socket。
+ */
+export function connectPresence() {
+  withSocket((instance) => {
+    if (instance.connected) instance.emit("presence:get", {}, (res) => applyPresence(res));
+  });
+}
+
+/** 服务端推送 / 主动查询回来的在线人数。 */
+function applyPresence(payload) {
+  const online = Number(payload && payload.online);
+  if (!Number.isFinite(online)) return;
+  state.online.onlineCount = Math.max(0, Math.trunc(online));
+  state.online.onlineKnown = true;
+  // 只刷新徽标：在线人数变化很频繁，没必要整页重算。
+  updateOnlineBadge();
+}
+
+/** 被限流时的提示：带上规则与还要等多久，别只丢一句「失败」。 */
+function rateLimitMessage(res) {
+  const retryMs = Number(res && res.retryAfterMs);
+  const seconds = Number.isFinite(retryMs) && retryMs > 0 ? Math.ceil(retryMs / 1000) : 60;
+  const wait = seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;
+
+  const windowMs = Number(res && res.windowMs);
+  const limit = Number(res && res.limit);
+  const rule = windowMs > 0 && limit > 0
+    ? `（每 ${Math.max(1, Math.round(windowMs / 60000))} 分钟最多 ${limit} 个房间）`
+    : "";
+  return `开房太频繁${rule}，请 ${wait}后再试`;
+}
+
 const REASON_TEXT = {
   "not-found": "房间不存在，请核对房间号",
   full: "房间已满或对局已开始",
@@ -73,6 +109,7 @@ const REASON_TEXT = {
   unchanged: "尺寸没有变化",
   "not-finished": "本局还没结束",
   waiting: "等待对手加入",
+  "rate-limited": "开房太频繁，请稍后再试",
   turn: "还没轮到你落子",
   "opponent-offline": "对手掉线，对局暂停",
   "opponent-left": "对手已离开房间",
@@ -103,26 +140,34 @@ export function setMoveLimit(value) {
 function bindSocketEvents(instance) {
   instance.on("connect", () => {
     state.online.socketReady = true;
+    // 连接 / 重连后同步一次在线人数，之后由 presence 广播增量更新。
+    instance.emit("presence:get", {}, (res) => applyPresence(res));
     if (state.mode === "online" && !resumeAttempted) tryResume(instance);
     updateUI();
   });
 
   instance.on("disconnect", () => {
     state.online.socketReady = false;
+    state.online.onlineKnown = false;
     resumeAttempted = false;
     if (state.mode === "online") {
       state.online.status = "与服务器断开，正在重连…";
       showToast("与服务器断开，正在重连…");
-      updateUI();
     }
+    updateUI();
   });
 
   instance.on("connect_error", () => {
     state.online.socketReady = false;
+    state.online.onlineKnown = false;
     if (state.mode === "online") {
       state.online.status = "无法连接服务器，请确认服务已启动";
-      updateUI();
     }
+    updateUI();
+  });
+
+  instance.on("presence", (payload) => {
+    applyPresence(payload);
   });
 
   instance.on("room:state", (snapshot) => {
@@ -326,7 +371,9 @@ export function createRoom(size) {
       (res) => {
         if (state.mode !== "online") return;
         if (!res || !res.ok) {
-          state.online.status = reasonText(res && res.reason, "创建房间失败");
+          state.online.status = res && res.reason === "rate-limited"
+            ? rateLimitMessage(res)
+            : reasonText(res && res.reason, "创建房间失败");
           showToast(state.online.status);
           updateUI();
           return;
@@ -387,7 +434,9 @@ export function findMatch(size) {
         if (state.mode !== "online") return;
         if (!res || !res.ok) {
           state.online.phase = "idle";
-          state.online.status = reasonText(res && res.reason, "匹配失败");
+          state.online.status = res && res.reason === "rate-limited"
+            ? rateLimitMessage(res)
+            : reasonText(res && res.reason, "匹配失败");
           showToast(state.online.status);
           updateUI();
           return;

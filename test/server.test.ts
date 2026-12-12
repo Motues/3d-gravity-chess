@@ -5,16 +5,21 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { io as createClient, type Socket } from 'socket.io-client';
+import { Server } from 'socket.io';
 import { createGameServer, type GameServer } from '../src/app';
+import { registerOnline } from '../src/online';
 
 let game: GameServer;
 let baseUrl = '';
 
 before(async () => {
-  game = createGameServer();
+  // 端到端测试会在同一 IP（127.0.0.1）上反复建房，这里关掉限流；
+  // 限流本身由单独的用例与 test/ratelimit.test.ts 覆盖。
+  game = createGameServer({ roomRateLimit: { max: 0 } });
   const port = await game.start(0, '127.0.0.1');
   baseUrl = `http://127.0.0.1:${port}`;
 });
@@ -23,9 +28,9 @@ after(async () => {
   await game.close();
 });
 
-function connect(): Promise<Socket> {
+function connect(url = baseUrl): Promise<Socket> {
   return new Promise((resolve, reject) => {
-    const client = createClient(baseUrl, {
+    const client = createClient(url, {
       transports: ['websocket'],
       forceNew: true,
       reconnection: false,
@@ -98,11 +103,47 @@ function nextStateWhere(
   });
 }
 
+/** 只起 socket.io + 联机协议，不加载静态资源 / AI 引擎，限流用例专用。 */
+async function startBareServer(roomRateLimit: { max: number; windowMs: number }): Promise<{
+  url: string;
+  close(): Promise<void>;
+}> {
+  const httpServer = http.createServer();
+  const io = new Server(httpServer, {});
+  const sweeper = registerOnline(io, { roomRateLimit });
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const address = httpServer.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        clearInterval(sweeper);
+        io.close(() => {
+          if (!httpServer.listening) {
+            resolve();
+            return;
+          }
+          httpServer.close(() => resolve());
+        });
+        setTimeout(resolve, 2000).unref();
+      }),
+  };
+}
+
 test('HTTP 静态资源与健康检查', async () => {
   const health = await fetch(`${baseUrl}/healthz`);
   assert.equal(health.status, 200);
-  const healthBody = (await health.json()) as { ok: boolean; rooms: number; version: string };
+  const healthBody = (await health.json()) as {
+    ok: boolean;
+    rooms: number;
+    online: number;
+    version: string;
+  };
   assert.equal(healthBody.ok, true);
+  assert.ok(Number.isInteger(healthBody.online) && healthBody.online >= 0, '健康检查带在线人数');
 
   // 版本号必须跟 package.json 对齐：镜像里 `node dist/server.js` 不走 npm 脚本，
   // /healthz 是运维确认「跑的是哪个 tag」的唯一入口。
@@ -130,6 +171,80 @@ test('HTTP 静态资源与健康检查', async () => {
 
   const missing = await fetch(`${baseUrl}/not-a-route`);
   assert.equal(missing.status, 404);
+});
+
+test('实时在线人数：连接后能取到当前值，新连接会让数字 +1', async () => {
+  const first = await connect();
+  const second = await connect();
+
+  try {
+    const before = await emitAck<{ online: number }>(second, 'presence:get');
+    assert.ok(before.online >= 2, '已连接的两个客户端都应计入');
+
+    const third = await connect();
+    try {
+      const after = await emitAck<{ online: number }>(third, 'presence:get');
+      assert.equal(after.online, before.online + 1, '新连接应立即计入在线人数');
+    } finally {
+      third.disconnect();
+    }
+  } finally {
+    first.disconnect();
+    second.disconnect();
+  }
+});
+
+test('按 IP 限流：超出窗口额度后拒绝建房并返回重试时间', async () => {
+  const limited = await startBareServer({ max: 2, windowMs: 60_000 });
+  const client = await connect(limited.url);
+
+  try {
+    assert.equal((await emitAck(client, 'room:create', { size: 5 })).ok, true, '第 1 个房间');
+    assert.equal((await emitAck(client, 'room:create', { size: 6 })).ok, true, '第 2 个房间');
+
+    const rejected = await emitAck<any>(client, 'room:create', { size: 5 });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.reason, 'rate-limited');
+    assert.equal(rejected.limit, 2);
+    assert.equal(rejected.windowMs, 60_000);
+    assert.ok(
+      rejected.retryAfterMs > 0 && rejected.retryAfterMs <= 60_000,
+      `重试时间应在窗口内，实际 ${rejected.retryAfterMs}ms`,
+    );
+  } finally {
+    client.disconnect();
+    await limited.close();
+  }
+});
+
+test('按 IP 限流：随机匹配真正配对时才扣额度', async () => {
+  const limited = await startBareServer({ max: 1, windowMs: 60_000 });
+
+  const host = await connect(limited.url);
+  const guest = await connect(limited.url);
+  const third = await connect(limited.url);
+
+  try {
+    // 第 1 个人只是排队，不应消耗额度。
+    const queued = await emitAck(host, 'match:join', { size: 5 });
+    assert.equal(queued.ok, true);
+    assert.equal(queued.status, 'queued');
+
+    // 配对成功时才记一次：额度 1 就用完了。
+    const matched = await emitAck(guest, 'match:join', { size: 5 });
+    assert.equal(matched.ok, true);
+    assert.equal(matched.status, 'matched');
+
+    const rejected = await emitAck<any>(third, 'match:join', { size: 5 });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.reason, 'rate-limited');
+    assert.equal(rejected.limit, 1);
+  } finally {
+    host.disconnect();
+    guest.disconnect();
+    third.disconnect();
+    await limited.close();
+  }
 });
 
 test('建房 → 加入 → 落子 → 判胜 → 双方再来一局', async () => {

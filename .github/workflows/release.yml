@@ -46,7 +46,7 @@ jobs:
               ghcr.io/motues/3d-gravity-chess:${{ github.ref_name }}
             ```
 
-            镜像同时带有去掉 `v` 的版本标签（例如 `0.1.0`、`0.1`），正式版还会更新 `latest`。
+            镜像同时带有去掉 `v` 的版本标签（例如 `0.1.1`、`0.1`），正式版还会更新 `latest`。
             仓库配好 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` 后，同一套标签也会发布到 Docker Hub
             `motues/3d-gravity-chess`：`docker pull motues/3d-gravity-chess:${{ github.ref_name }}`。
         env:

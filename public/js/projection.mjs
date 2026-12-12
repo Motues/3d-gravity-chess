@@ -107,7 +107,8 @@ export function project3DTo2D(x, y, z) {
   const N = state.N;
   const wx = (x - (N - 1) / 2) * CONFIG.CELL;
   const wy = (y - (N - 1) / 2) * CONFIG.CELL;
-  const wz = (z + 0.5) * CONFIG.LAYER;
+  // 与 render.mjs 的 pieceZ() 一致：底层球底贴住棋盘表面。
+  const wz = z * CONFIG.LAYER + CONFIG.PIECE_RADIUS;
   return projectWorld(wx, wy, wz);
 }
 

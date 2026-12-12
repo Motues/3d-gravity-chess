@@ -30,6 +30,12 @@ const by = (index) => (index - state.N / 2) * CONFIG.CELL;
 const cxw = (x) => (x - (state.N - 1) / 2) * CONFIG.CELL;
 const cyw = (y) => (y - (state.N - 1) / 2) * CONFIG.CELL;
 const topZ = () => state.N * CONFIG.LAYER;
+/**
+ * 棋子球心高度：最底层球底正好落在棋盘表面（z = 0），
+ * 往上一层再加一个层距。原来的 (z + 0.5) * LAYER 会让底层棋子悬空约 0.12，
+ * 看起来像飘在棋盘上。
+ */
+const pieceZ = (z) => z * CONFIG.LAYER + CONFIG.PIECE_RADIUS;
 
 function columnIsFull(x, y) {
   return getDropZ(state.board, x, y) < 0;
@@ -208,9 +214,10 @@ function drawCubeEdges() {
 /**
  * 棋盘底部的行列编号：A.. 沿镜头最近的一条边，1..N 沿另一条边，
  * 贴在底面外侧，随视角一起转动，始终朝向观察者。
+ *
+ * 净屏模式（隐藏格线）也保留这组坐标：格线可以不要，读盘位置不能没有。
  */
 function drawAxisLabels() {
-  if (state.cleanView) return;
   const N = state.N;
   const basis = state.view.basis;
   if (!basis) return;
@@ -261,7 +268,7 @@ function drawCellDots() {
     for (let y = 0; y < N; y += 1) {
       for (let z = 0; z < N; z += 1) {
         if (state.board[x][y][z]) continue;
-        const p = projectWorld(cxw(x), cyw(y), (z + 0.5) * CONFIG.LAYER);
+        const p = projectWorld(cxw(x), cyw(y), pieceZ(z));
         if (p.depth <= 0.05) continue;
         if (p.depth < minDepth) minDepth = p.depth;
         if (p.depth > maxDepth) maxDepth = p.depth;
@@ -332,7 +339,7 @@ function animationWorldZ(now) {
   const t = Math.min(1, Math.max(0, (now - a.start) / a.duration));
   const eased = t * t; // 加速下落，模拟重力
   const startZ = topZ() + CONFIG.LAYER * 0.86;
-  const endZ = (a.z + 0.5) * CONFIG.LAYER;
+  const endZ = pieceZ(a.z);
   return startZ + (endZ - startZ) * eased;
 }
 
@@ -499,7 +506,7 @@ function drawSceneObjects(now) {
 
         const wx = cxw(x);
         const wy = cyw(y);
-        const wz = (z + 0.5) * CONFIG.LAYER;
+        const wz = pieceZ(z);
         items.push({
           type: "piece",
           x,

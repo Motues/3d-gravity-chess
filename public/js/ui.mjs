@@ -309,17 +309,25 @@ function updateButtons() {
   const busy = state.animating || state.aiThinking;
 
   ui.undoBtn.disabled = isOnline || busy || state.history.length === 0;
-  ui.resultUndoBtn.disabled = ui.undoBtn.disabled;
   ui.restartBtn.disabled = isOnline;
   ui.clearScoreBtn.disabled =
     isOnline || (state.scores[1] === 0 && state.scores[2] === 0 && state.scores.draw === 0);
 
+  // 结算条：联机时双方各自确认，第二票才重开；「退出」只在联机出现。
+  ui.resultExitBtn.hidden = !isOnline;
   if (isOnline) {
-    const rivalGone = state.online.opponentLeft;
-    ui.resultRestartBtn.textContent = rivalGone
-      ? "对手已离开"
-      : state.online.rematchYou ? "已请求 · 等待对方" : "再来一局";
-    ui.resultRestartBtn.disabled = rivalGone || state.online.rematchYou;
+    const online = state.online;
+    const rivalGone = online.opponentLeft;
+    const youVoted = online.rematchYou;
+    const themVoted = online.rematchThem;
+
+    let label = "再来一局";
+    if (rivalGone) label = "对手已离开";
+    else if (youVoted) label = "已同意 · 等待对方";
+    else if (themVoted) label = "对手已同意 · 点击确认";
+
+    ui.resultRestartBtn.textContent = label;
+    ui.resultRestartBtn.disabled = rivalGone || youVoted;
   } else {
     ui.resultRestartBtn.textContent = "再来一局";
     ui.resultRestartBtn.disabled = false;
@@ -353,6 +361,8 @@ export function updateUI() {
   updateScores();
   updateRules();
   updateButtons();
+  // 投票状态变化只会走 updateUI（不会再次 showResultCard），副标题在这里重算。
+  if (state.gameOver) ui.resultSubtitle.textContent = resultSubtitleText(state.winner);
   updateMoveLog();
   updateViewControls();
   updateHoverHud();
@@ -417,6 +427,29 @@ function lineDirName(cells) {
   return span === 2 ? "面对角线" : "空间对角线";
 }
 
+/** 联机结算条的副标题后缀：把双方投票状态写出来。 */
+function onlineRematchSuffix() {
+  if (state.mode !== "online") return "";
+  const online = state.online;
+  if (online.opponentLeft) return " · 对手已离开房间";
+  if (online.rematchYou && online.rematchThem) return " · 双方已同意，即将开始";
+  if (online.rematchYou) return " · 已同意，等待对手确认";
+  if (online.rematchThem) return " · 对手已同意，等你确认";
+  return " · 双方都确认后开始下一局";
+}
+
+/** 结算条副标题：只由当前状态推导，投票变化时也能直接重算。 */
+function resultSubtitleText(winner) {
+  let text;
+  if (winner === "draw") {
+    text = `棋盘已满，未能连成 ${state.winLength} 子`;
+  } else {
+    const line = state.winningCells || [];
+    text = `连成 ${line.length || state.winLength} 子 · ${lineDirName(line)}`;
+  }
+  return text + onlineRematchSuffix();
+}
+
 /** 显示终局结算条。 */
 export function showResultCard(winner) {
   const isDraw = winner === "draw";
@@ -430,14 +463,7 @@ export function showResultCard(winner) {
     isDraw ? "rgba(150, 170, 190, .16)" : `rgba(${colors.rgb},.28)`,
   );
 
-  if (isDraw) {
-    ui.resultSubtitle.textContent = `棋盘已满，未能连成 ${state.winLength} 子`;
-  } else {
-    const line = state.winningCells || [];
-    ui.resultSubtitle.textContent =
-      `连成 ${line.length || state.winLength} 子 · ${lineDirName(line)}`;
-  }
-  if (state.mode === "online") ui.resultSubtitle.textContent += " · 双方同意后开始下一局";
+  ui.resultSubtitle.textContent = resultSubtitleText(winner);
 
   ui.resultCard.hidden = false;
 }

@@ -1,6 +1,7 @@
 /**
  * 浏览器冒烟测试：用本机 Chrome 驱动真实页面，验证新界面、两种棋盘模式、
- * 本地双人、6×6×6 五连判胜、联机房间（两个页面）、断线重连、人机与窄屏布局。
+ * 本地双人、6×6×6 五连判胜、联机房间（两个页面）、断线重连、
+ * 联机结算（双方确认再来一局 / 退出）、人机与窄屏布局。
  *
  * 需要先安装依赖（playwright-core 已在 devDependencies），然后：
  *   1. 启动服务：pnpm dev   或   node dist/server.js
@@ -77,6 +78,21 @@ async function clickBottomColumn(page, column) {
   await page.waitForTimeout(360);
 }
 
+/** 等某一侧的回合卡变成指定文案。 */
+function waitTurn(page, text) {
+  return page.waitForFunction(
+    (t) => document.getElementById("turnSub").textContent.includes(t),
+    text,
+    { timeout: 8000 },
+  );
+}
+
+/** 联机落子：等服务端广播 + 动画播完，再让下一步。 */
+async function dropBottom(page, column) {
+  await clickBottomColumn(page, column);
+  await page.waitForTimeout(140);
+}
+
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 
 try {
@@ -125,6 +141,18 @@ try {
   );
   check("悔棋后回到红方", true);
 
+  const canvasBox = await local.locator("#boardCanvas").boundingBox();
+  await local.mouse.move(
+    canvasBox.x + canvasBox.width * 0.5,
+    canvasBox.y + canvasBox.height * 0.45,
+  );
+  await local.waitForFunction(
+    () => !document.getElementById("hoverHud").hidden,
+    null,
+    { timeout: 3000 },
+  );
+  check("悬停列显示落点读数", (await local.textContent("#hoverHud")).includes("落在第"));
+
   console.log("切换到 6 × 6 × 6 五子棋并判胜");
   await local.click('#segBoard button[data-size="6"]');
   await local.waitForFunction(
@@ -152,7 +180,14 @@ try {
   check("结算副标题写明连成 5 子", (await local.textContent("#resultSubtitle")).includes("连成 5 子"));
   check("获胜连线高亮 5 格", (await local.locator("#stripTrack .mcell.win").count()) === 5);
   check("红方胜场 +1", (await local.textContent("#redScore")).trim() === "1");
+  check("结算条「悔棋」按钮已移除", (await local.locator("#resultUndoBtn").count()) === 0);
+  check("本地模式结算条不显示「退出」", await local.locator("#resultExitBtn").isHidden());
+  check("结算条保留「再来一局」", await local.locator("#resultRestartBtn").isVisible());
   await local.screenshot({ path: "doc/images/game-local.png" });
+
+  await local.click("#resultRestartBtn");
+  await local.waitForSelector("#resultCard", { state: "hidden", timeout: 3000 });
+  check("本地结算条「再来一局」可开新局", true);
 
   console.log("联机模式：建房 + 加入 + 落子同步");
   await local.click('#segMode button[data-mode="online"]');
@@ -244,6 +279,58 @@ try {
   );
   check("刷新后自动回到原房间", true);
   check("重连后仍是黄方", (await guest.textContent("#roomRoleText")).includes("黄方"));
+
+  console.log("联机结算：双方弹窗、对等确认、退出");
+  // 第一局：红方（房主）在底层 y=0 连下 5 子；黄方在 F1 列垫子。
+  for (let i = 0; i < 5; i += 1) {
+    await waitTurn(local, "轮到你");
+    await dropBottom(local, i);
+    if (i < 4) {
+      await waitTurn(guest, "轮到你");
+      await dropBottom(guest, 5);
+    }
+  }
+  await local.waitForSelector("#resultCard", { state: "visible", timeout: 8000 });
+  await guest.waitForSelector("#resultCard", { state: "visible", timeout: 8000 });
+  check("联机终局双方同时弹窗", true);
+  check("联机弹窗已无「悔棋」", (await local.locator("#resultUndoBtn").count()) === 0);
+  check("联机弹窗出现「退出」", await local.locator("#resultExitBtn").isVisible());
+  check("联机结算标题", (await local.textContent("#resultTitle")).includes("你赢了"));
+
+  await local.click("#resultRestartBtn");
+  await guest.waitForFunction(
+    () => document.getElementById("resultRestartBtn").textContent.includes("对手已同意"),
+    null,
+    { timeout: 8000 },
+  );
+  check("房主投票后按钮转为等待", (await local.textContent("#resultRestartBtn")).includes("等待对方"));
+
+  await guest.click("#resultRestartBtn");
+  await local.waitForSelector("#resultCard", { state: "hidden", timeout: 8000 });
+  await guest.waitForSelector("#resultCard", { state: "hidden", timeout: 8000 });
+  check("双方都确认后才开始新一局", true);
+  check("新一局清空记录", (await local.locator("#moveLog .mv").count()) === 0);
+  check("新一局交换先手", (await local.textContent("#turnName")).includes("黄方"));
+
+  // 第二局：黄方先手连下 5 子，然后房主点「退出」回大厅。
+  for (let i = 0; i < 5; i += 1) {
+    await waitTurn(guest, "轮到你");
+    await dropBottom(guest, 6 + i);
+    if (i < 4) {
+      await waitTurn(local, "轮到你");
+      await dropBottom(local, 11);
+    }
+  }
+  await local.waitForSelector("#resultCard", { state: "visible", timeout: 8000 });
+  await local.click("#resultExitBtn");
+  await local.waitForSelector("#onlineLobby", { state: "visible", timeout: 5000 });
+  check("结算「退出」回到联机大厅", true);
+  await guest.waitForFunction(
+    () => document.getElementById("roomRoleText").textContent.includes("对手已离开"),
+    null,
+    { timeout: 8000 },
+  );
+  check("对手收到「已离开」提示", true);
 
   console.log("比分隔离：本地局与联机局互不影响");
   await local.click('#segMode button[data-mode="local"]');

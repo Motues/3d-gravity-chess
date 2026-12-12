@@ -61,6 +61,44 @@ function tracePolygon(points) {
   ctx.closePath();
 }
 
+/**
+ * 单调链求凸包：投影后的立柱轮廓在透视下不再是矩形，
+ * 直接把 8 个顶点包一圈才能正确填充光柱。
+ */
+function convexHull(points) {
+  const pts = points.slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
+  if (pts.length <= 2) return pts;
+
+  const cross = (o, a, b) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+  const lower = [];
+  for (let i = 0; i < pts.length; i += 1) {
+    while (
+      lower.length >= 2 &&
+      cross(lower[lower.length - 2], lower[lower.length - 1], pts[i]) <= 0
+    ) {
+      lower.pop();
+    }
+    lower.push(pts[i]);
+  }
+
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i -= 1) {
+    while (
+      upper.length >= 2 &&
+      cross(upper[upper.length - 2], upper[upper.length - 1], pts[i]) <= 0
+    ) {
+      upper.pop();
+    }
+    upper.push(pts[i]);
+  }
+
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
 /** 极轻的背景明暗：中心略亮、四角略沉，用来把棋盘托出来。 */
 function drawAmbient() {
   const w = state.view.width;
@@ -166,11 +204,13 @@ function drawFloor() {
 }
 
 /**
- * 立方体骨架：地面 + 四条竖棱 + 一个顶面轮廓。
+ * 立方体骨架：地面 + 四条竖棱 + 顶面轮廓与顶面分割线。
  *
  * 早期版本把每一层的网格、每根立柱的顶框都画出来，空旷的上半部分就变成了
  * 一只铁笼，把棋子压得没有存在感。现在只留一副"玻璃展柜"的骨架：
  * 高度感交给格心点，落点反馈交给悬停时出现的那一根立柱。
+ * 顶面补一层与底面同款的细分线，交代每一列在顶上占哪一格；
+ * 只画内部线，外轮廓由闭合线单独描，避免顶边被描两遍。
  */
 function drawCubeEdges() {
   if (state.cleanView) return;
@@ -195,6 +235,23 @@ function drawCubeEdges() {
     const roof = projectWorld(corners[i][0], corners[i][1], top);
     ctx.moveTo(bottom.x, bottom.y);
     ctx.lineTo(roof.x, roof.y);
+  }
+  ctx.stroke();
+
+  // 顶面内部横纵分割线：与底面格线同一套位置，只画内部线。
+  ctx.globalAlpha = 0.34;
+  ctx.beginPath();
+  for (let i = 1; i < state.N; i += 1) {
+    const wx = bx(i);
+    const wy = by(i);
+    let p1 = projectWorld(wx, -half, top);
+    let p2 = projectWorld(wx, half, top);
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    p1 = projectWorld(-half, wy, top);
+    p2 = projectWorld(half, wy, top);
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
   }
   ctx.stroke();
 
@@ -292,7 +349,13 @@ function drawCellDots() {
   ctx.restore();
 }
 
-/** 立柱边线只画当前悬停/选中的那一根，而且只画还空着的那一段。 */
+/**
+ * 悬停 / 键盘选中列的整根光柱：从棋盘表面一直亮到顶面。
+ *
+ * 早期只从"下一枚会落到的层"往上画，柱子堆了几颗球之后高光就只剩顶上一小截；
+ * 现在整根柱子的四条竖棱都画满，并叠一层淡色填充，让"这一整条被选中"
+ * 一眼可见。满列没有落点，只保留顶面标记，不再整根发亮。
+ */
 function drawColumnGuides() {
   if (state.cleanView || state.gameOver) return;
   const active = getActiveColumn();
@@ -303,9 +366,6 @@ function drawColumnGuides() {
   const wy = cyw(active.y);
   const full = columnIsFull(active.x, active.y);
   const color = full ? null : playerPalette(state.currentPlayer);
-  // 从"下一枚会落到的位置"画到顶面：空柱就是整根，堆满的柱子只剩一点点。
-  const filled = getDropZ(state.board, active.x, active.y);
-  const baseZ = full || filled < 0 ? topZ() : Math.max(0, filled) * CONFIG.LAYER;
   const corners = [
     [wx - halfCell, wy - halfCell],
     [wx + halfCell, wy - halfCell],
@@ -314,14 +374,38 @@ function drawColumnGuides() {
   ];
 
   ctx.save();
+
+  if (color) {
+    // 光柱填充：8 个顶点投影后取凸包，顶部略亮、底部近透明。
+    const projected = [];
+    for (let i = 0; i < corners.length; i += 1) {
+      const [px, py] = corners[i];
+      projected.push(projectWorld(px, py, 0));
+      projected.push(projectWorld(px, py, topZ()));
+    }
+    const hull = convexHull(projected);
+    if (hull.length >= 3) {
+      tracePolygon(hull);
+      const topY = Math.min(...hull.map((p) => p.y));
+      const bottomY = Math.max(...hull.map((p) => p.y));
+      const beam = ctx.createLinearGradient(0, topY, 0, bottomY);
+      beam.addColorStop(0, rgba(color.rgb, 0.11));
+      beam.addColorStop(0.6, rgba(color.rgb, 0.06));
+      beam.addColorStop(1, rgba(color.rgb, 0.02));
+      ctx.fillStyle = beam;
+      ctx.fill();
+    }
+  }
+
+  // 四条竖棱画满整根柱子：不再在已有棋子处截断。
   ctx.strokeStyle = color
-    ? rgba(color.rgb, 0.20)
+    ? rgba(color.rgb, 0.34)
     : tone("--cv-guide-full", "rgba(255, 255, 255, 0.1)");
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let i = 0; i < 4; i += 1) {
     const [px, py] = corners[i];
-    const bottom = projectWorld(px, py, baseZ);
+    const bottom = projectWorld(px, py, 0);
     const top = projectWorld(px, py, topZ());
     if (top.y >= bottom.y - 0.5) continue;
     ctx.moveTo(bottom.x, bottom.y);
@@ -490,7 +574,27 @@ function drawOrb(wx, wy, wz, player, options = {}) {
   ctx.restore();
 }
 
-/** 按深度排序绘制棋子与柱顶边框，保证前后遮挡大致正确。 */
+/**
+ * 落点预览球：当前悬停列"下一枚会落到哪儿"。
+ * 只有轮到自己、列未满、也没有正在播放落子动画时才给，
+ * 避免把对手回合的预判或者半空中的动画球误读成已经落子。
+ */
+function landingPreview() {
+  if (state.gameOver || !isHumanTurn()) return null;
+  const active = getActiveColumn();
+  if (!active) return null;
+  const dropZ = getDropZ(state.board, active.x, active.y);
+  if (dropZ < 0) return null;
+
+  return {
+    player: state.currentPlayer,
+    wx: cxw(active.x),
+    wy: cyw(active.y),
+    wz: pieceZ(dropZ),
+  };
+}
+
+/** 按深度排序绘制棋子、预览球与柱顶边框，保证前后遮挡大致正确。 */
 function drawSceneObjects(now) {
   const N = state.N;
   const winSet = new Set(state.winningCells.map((c) => cellKey(c.x, c.y, c.z)));
@@ -541,12 +645,30 @@ function drawSceneObjects(now) {
     });
   }
 
+  // 半透明预览球：参与同一套深度排序，前面的棋子会自然遮住它。
+  const preview = landingPreview();
+  if (preview) {
+    items.push({
+      type: "ghost",
+      player: preview.player,
+      wx: preview.wx,
+      wy: preview.wy,
+      wz: preview.wz,
+      ghost: true,
+      winning: false,
+      depth: cameraDepth(preview.wx, preview.wy, preview.wz),
+    });
+  }
+
   // 远 → 近。
   items.sort((a, b) => b.depth - a.depth);
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    drawOrb(item.wx, item.wy, item.wz, item.player, { winning: item.winning });
+    drawOrb(item.wx, item.wy, item.wz, item.player, {
+      winning: item.winning,
+      alpha: item.ghost ? 0.32 : 1,
+    });
   }
 }
 

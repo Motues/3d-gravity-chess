@@ -188,7 +188,12 @@ export function pickColumn(mouseX, mouseY) {
   const N = state.N;
   const halfCell = CONFIG.CELL * 0.5;
   const zMin = -0.08;
-  const zMax = N * CONFIG.LAYER + CONFIG.LAYER * 0.95;
+  // 拾取盒必须止步于顶面：早期为了"从上方也能选中"把 zMax 抬高了近一层，
+  // 结果射线会在到达顶面之前先穿过前排柱子在顶面以上的那段盒子，
+  // 顶面 hover 因此整体偏出去半格到两格（越斜越明显）。顶面本身已经
+  // 是立方体的上边界，盒子与顶面对齐后，射线第一次进入棋盘的位置
+  // 就是鼠标真正指向的那一格。
+  const zMax = N * CONFIG.LAYER + 0.01;
 
   let best = null;
   let bestT = Infinity;

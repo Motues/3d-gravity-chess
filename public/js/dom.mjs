@@ -68,9 +68,8 @@ export const ui = {
   resultCardInner: byId("resultCardInner"),
   resultTitle: byId("resultTitle"),
   resultSubtitle: byId("resultSubtitle"),
-  resultUndoBtn: byId("resultUndoBtn"),
   resultRestartBtn: byId("resultRestartBtn"),
-
+  resultExitBtn: byId("resultExitBtn"),
   stripTrack: byId("stripTrack"),
   ruleWin: byId("ruleWin"),
   ruleMode: byId("ruleMode"),

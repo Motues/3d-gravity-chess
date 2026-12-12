@@ -169,9 +169,13 @@ function bindUI() {
     startNewRound();
   });
 
-  ui.resultUndoBtn.addEventListener("click", () => {
-    if (state.mode === MODES.ONLINE) return;
-    undoMove();
+  // 联机结算弹窗的「退出」= 离开房间回大厅；本地 / 人机不显示这个按钮。
+  ui.resultExitBtn.addEventListener("click", () => {
+    if (state.mode === MODES.ONLINE) {
+      leaveRoom();
+      return;
+    }
+    hideResultCard();
   });
 
   ui.roomInput.addEventListener("input", () => {

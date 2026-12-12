@@ -134,6 +134,9 @@ const NUMERIC_KEYS: Array<keyof EvalParams> = [
   'openBonus',
   'nearWin',
   'staticScale',
+  'winMove',
+  'doubleSetup',
+  'setupMove',
 ];
 
 const LIMITS: Record<string, [number, number]> = {
@@ -142,8 +145,11 @@ const LIMITS: Record<string, [number, number]> = {
   scale4: [0.2, 5],
   scale5: [0.2, 5],
   openBonus: [1, 3],
-  nearWin: [20_000, 400_000],
+  nearWin: [0, 200_000],
   staticScale: [0, 8],
+  winMove: [0, 300_000],
+  doubleSetup: [0, 400_000],
+  setupMove: [0, 60_000],
 };
 
 function perturb(base: EvalParams, sigma: number): EvalParams {

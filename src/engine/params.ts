@@ -2,7 +2,9 @@
  * 评估参数：集中在这里，方便自对弈调参（tools/tune.ts）整体替换。
  *
  * 权重是「窗口内有 k 个己方子」的基础分，实际分值还要乘上「还有可落子空位」
- * 的开放度奖励；nearWin 是「差一子就能成线、且落点可下」的分值。
+ * 的开放度奖励。差一子成线、补点也能落的窗口按 nearWin 计（按窗口），
+ * 另外 threat 表再按「不同落点」计一次 winMove —— 这样同一个补点被两个窗口
+ * 共享时不会重复放大，而双杀（两个不同补点）仍然明显更值钱。
  * 局面评估必须严格小于 WIN_SCORE，胜负永远优先于局面好坏。
  */
 
@@ -14,10 +16,21 @@ export interface EvalParams {
   scale5: number;
   /** 窗口里还有可落子空位时的倍率。 */
   openBonus: number;
-  /** 差一子成线且能落时的分值。 */
+  /** 差一子成线、且补点能落时每个窗口的分值（按窗口计）。 */
   nearWin: number;
   /** 静态位置分（中心 / 低层）的倍率。 */
   staticScale: number;
+  /** 一个「落下即胜」落点的分值（按不同落点计，不再按窗口重复计价）。 */
+  winMove: number;
+  /**
+   * 一个「一手造出双威胁」落点的分值。
+   *
+   * 默认 0：双杀与反双杀已经由静态搜索精确判定（直接给必胜/必败分），
+   * 静态评估里再加一项只会重复计价；需要时可以用 `pnpm tune:ai` 打开再调。
+   */
+  doubleSetup: number;
+  /** 一个「能造出单个成线点」的强制手分值（默认同上，交给搜索判定）。 */
+  setupMove: number;
 }
 
 export const DEFAULT_EVAL: EvalParams = {
@@ -26,8 +39,11 @@ export const DEFAULT_EVAL: EvalParams = {
   scale4: 1,
   scale5: 1,
   openBonus: 1.5,
-  nearWin: 90_000,
+  nearWin: 45_000,
   staticScale: 2,
+  winMove: 45_000,
+  doubleSetup: 0,
+  setupMove: 0,
 };
 
 /** 基础权重表：下标是窗口内己方子数。 */

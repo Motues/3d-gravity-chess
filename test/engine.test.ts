@@ -9,8 +9,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkWin, createGrid, dropZ, type Grid, type Player } from '../src/game';
 import { winLength } from '../src/engine';
+import { geometryFor } from '../src/engine/geometry';
 import { positionFromNested } from '../src/engine/position';
+import { findDoubleThreat, searchRoot } from '../src/engine/search';
 import { bookEntry, bookLookup, hasBook, transformColumn } from '../src/engine/book';
+import { BOOK_DATA } from '../src/engine/book-data';
 
 const SIZES: Array<5 | 6> = [5, 6];
 
@@ -176,13 +179,13 @@ test('开局库记录在 8 种对称变换下是同一个键', () => {
 
   const pos = positionFromNested(board, size, win);
   const col = 0 * size + 2;
-  const [baseKey, baseStored] = bookEntry(pos, 2, col);
+  const [baseKey, baseStored] = bookEntry(pos, 2, [col]);
 
   for (let transform = 0; transform < 8; transform += 1) {
     const rotated = transformedBoard(board, size, transform);
     const rotatedPos = positionFromNested(rotated, size, win);
     const rotatedCol = transformColumn(col, transform, size);
-    const [key, stored] = bookEntry(rotatedPos, 2, rotatedCol);
+    const [key, stored] = bookEntry(rotatedPos, 2, [rotatedCol]);
     assert.equal(key, baseKey, `变换 ${transform} 的键应当一致`);
     assert.equal(stored, baseStored, `变换 ${transform} 的库内列号应当一致`);
   }
@@ -210,4 +213,184 @@ test('开局库命中时给出合法落点', () => {
       board[x][y][ply === 0 ? 0 : board[x][y].filter((v) => v !== 0).length] = player;
     }
   }
+});
+
+test('增量威胁表与暴力重算一致（成线点 / 双杀点）', () => {
+  for (const size of SIZES) {
+    const win = winLength(size);
+    const geo = geometryFor(size, win);
+    for (let seed = 1; seed <= 80; seed += 1) {
+      const grid = randomGrid(size, 3 + (seed % (size * size + 4)), seed);
+      if (!grid) continue;
+      const pos = positionFromNested(grid, size, win);
+
+      for (const player of [1, 2] as const) {
+        // 一级：落下即胜的点数
+        let bruteWins = 0;
+        const bruteSetup = new Array<number>(pos.geo.cellCount).fill(0);
+        for (let col = 0; col < size * size; col += 1) {
+          const x = col % size;
+          const y = (col / size) | 0;
+          const z = dropZ(grid, x, y);
+          if (z < 0) continue;
+          grid[x][y][z] = player;
+          if (checkWin(grid, x, y, z, player)) bruteWins += 1;
+          grid[x][y][z] = 0;
+        }
+        assert.equal(pos.winMoves(player), bruteWins, `${size}^3 seed=${seed} p${player} winMoves`);
+
+        // 二级：把每个窗口的「差两子、两个空位都能落」摊到空位上
+        for (let w = 0; w < geo.windowCount; w += 1) {
+          let mine = 0;
+          let theirs = 0;
+          const empties: number[] = [];
+          for (let k = 0; k < win; k += 1) {
+            const cell = geo.windows[w * win + k];
+            const value = pos.cells[cell];
+            if (value === player) mine += 1;
+            else if (value !== 0) theirs += 1;
+            else empties.push(cell);
+          }
+          if (theirs > 0 || mine !== win - 2) continue;
+          const [a, b] = empties;
+          const playable = (cell: number): boolean =>
+            pos.heights[(cell / size) | 0] === cell % size;
+          const colOf = (cell: number): number => (cell / size) | 0;
+          const zOf = (cell: number): number => cell % size;
+          // 在 a 落子后 b 才成为成线点：b 现在能落，或 b 正好是 a 上方那一格。
+          const reachable = (from: number, to: number): boolean =>
+            playable(to) || (colOf(to) === colOf(from) && zOf(to) === zOf(from) + 1);
+          if (playable(a) && reachable(a, b)) bruteSetup[a] += 1;
+          if (playable(b) && reachable(b, a)) bruteSetup[b] += 1;
+        }
+        for (let cell = 0; cell < pos.geo.cellCount; cell += 1) {
+          assert.equal(
+            pos.setupAt(player, cell),
+            bruteSetup[cell],
+            `${size}^3 seed=${seed} p${player} cell=${cell} setup`,
+          );
+        }
+        let bruteSetups = 0;
+        let bruteDouble = 0;
+        for (const value of bruteSetup) {
+          if (value > 0) bruteSetups += 1;
+          if (value >= 2) bruteDouble += 1;
+        }
+        assert.equal(
+          pos.doubleSetupMoves(player),
+          bruteDouble,
+          `${size}^3 seed=${seed} p${player} doubleSetup`,
+        );
+
+        // 双杀候选的完备性：在自己还没有成线点时，一手造出两个成线点的格子 setup 必然 >= 2。
+        // （已经有成线点时搜索早已终局，findDoubleThreat 也只在这种局面之外被调用。）
+        if (pos.winMoves(player) === 0) {
+          for (let col = 0; col < size * size; col += 1) {
+            if (pos.heights[col] >= size) continue;
+            const cell = col * size + pos.heights[col];
+            const before = pos.setupAt(player, cell);
+            pos.make(col, player);
+            const double = pos.winMoves(player) >= 2;
+            pos.unmake(col, player);
+            if (double) {
+              assert.ok(before >= 2, `${size}^3 seed=${seed} p${player} (${cell}) 双杀点 setup=${before}`);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test('开局库每条记录的备选着法：数量 1–3、互不相同、都在棋盘内', () => {
+  for (const size of SIZES) {
+    const entries = (BOOK_DATA as Record<number, ReadonlyArray<readonly [number, ...number[]]>>)[size];
+    if (!entries) continue;
+    let multi = 0;
+    for (const [key, ...cols] of entries) {
+      assert.ok(Number.isInteger(key), '键必须是整数');
+      assert.ok(cols.length >= 1 && cols.length <= 3, `${size}^3 键 ${key} 有 ${cols.length} 个备选`);
+      assert.equal(new Set(cols).size, cols.length, `${size}^3 键 ${key} 备选重复`);
+      for (const col of cols) {
+        assert.ok(col >= 0 && col < size * size, `${size}^3 键 ${key} 列号越界：${col}`);
+      }
+      if (cols.length > 1) multi += 1;
+    }
+    assert.ok(multi > 0, `${size}^3 应当有若干「多备选」局面`);
+  }
+});
+
+test('双杀复核：不允许「落子后反而给对手造出成线点」的假双杀', () => {
+  for (const size of SIZES) {
+    const win = winLength(size);
+    let found = 0;
+    for (let seed = 1; seed <= 120; seed += 1) {
+      const grid = randomGrid(size, 3 + (seed % (size * size + 6)), seed);
+      if (!grid) continue;
+      const pos = positionFromNested(grid, size, win);
+      for (const player of [1, 2] as const) {
+        const col = findDoubleThreat(pos, player);
+        if (col < 0) continue;
+        found += 1;
+        pos.make(col, player);
+        assert.ok(pos.winMoves(player) >= 2, `${size}^3 seed=${seed} 双杀点应当留下两个成线点`);
+        assert.equal(
+          pos.winMoves(3 - player),
+          0,
+          `${size}^3 seed=${seed} 双杀点把对手的成线点也造出来了（对手先赢）`,
+        );
+        pos.unmake(col, player);
+      }
+    }
+    assert.ok(found > 0, `${size}^3 样本里应当出现双杀点`);
+  }
+});
+
+test('近分带重搜：备选分数都在带宽内、都标成精确，且落点合法', () => {
+  const size = 5;
+  const win = winLength(size);
+  const band = 30;
+  const blank = (): number[][][] =>
+    Array.from({ length: size }, () =>
+      Array.from({ length: size }, () => new Array<number>(size).fill(0)),
+    );
+  // 近分带只在「局面还很空、很多手几乎等价」时才有多备选，用开局局面来测。
+  const boards = [blank()];
+  const one = blank();
+  one[2][2][0] = 1;
+  boards.push(one);
+  const two = blank();
+  two[2][2][0] = 1;
+  two[1][2][0] = 2;
+  boards.push(two);
+
+  let checked = 0;
+  for (const board of boards) {
+    const pos = positionFromNested(board, size, win);
+    const result = searchRoot(pos, pos.stones === 0 ? 1 : 2, {
+      deadline: performance.now() + 900,
+      budgetMs: 900,
+      nodeLimit: 3_000_000,
+      maxDepth: 10,
+      width: 99,
+      jitter: 0,
+      randomRate: 0,
+      nearEqualBand: band,
+    });
+    if (result.score > 1e6) continue; // 必胜局面走的是强制手捷径
+    const exact = result.scores.filter((s) => s.exact);
+    if (exact.length < 2) continue; // 这一轮没跑完，或带宽内只有它自己
+    checked += 1;
+
+    const top = Math.max(...exact.map((s) => s.score));
+    for (const entry of exact) {
+      assert.ok(
+        top - entry.score <= band + 1e-6,
+        `备选 ${entry.col} 的分数 ${entry.score} 超出带宽（top=${top}）`,
+      );
+      assert.ok(pos.heights[entry.col] < size, `备选 ${entry.col} 必须还能落子`);
+    }
+  }
+
+  assert.ok(checked > 0, '应当至少有一个局面跑出多备选');
 });

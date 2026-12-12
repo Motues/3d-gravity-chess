@@ -95,7 +95,7 @@ git push origin v0.1.0
 
 | 工作流 | 触发 | 做什么 |
 | --- | --- | --- |
-| `Docker Build and Publish` | `v` 开头的 tag | 先跑 `pnpm typecheck` + `pnpm test`，通过后构建镜像推到 GHCR `ghcr.io/motues/3d-gravity-chess`，标签为 `0.1.0`、`0.1`、`v0.1.0`，正式版另加 `latest` |
+| `Docker Build and Publish` | `v` 开头的 tag | 先跑 `pnpm typecheck` + `pnpm test`，通过后构建镜像推到 GHCR `ghcr.io/motues/3d-gravity-chess`（配了 Docker Hub 凭据时再推一份 `motues/3d-gravity-chess`），标签为 `0.1.0`、`0.1`、`v0.1.0`，正式版另加 `latest` |
 | `Release` | `v` 开头的 tag | 用该 tag 建 GitHub Release，附自动生成的变更记录与拉取命令 |
 
 测试不过就不会出镜像；tag 与 `package.json` 的 `version` 不一致也会在第一步失败，避免发布版本号对不上的镜像。
@@ -103,12 +103,29 @@ git push origin v0.1.0
 直接拉起已发布的镜像：
 
 ```bash
+# GHCR（开箱即用，靠 GITHUB_TOKEN 发布）
 docker pull ghcr.io/motues/3d-gravity-chess:latest
+
+# Docker Hub（需要在仓库里配好下面两个 secret 才会发布）
+docker pull motues/3d-gravity-chess:latest
+
 docker run -d --name gravity-chess -p 3000:3000 -e PORT=3000 \
   ghcr.io/motues/3d-gravity-chess:latest
 ```
 
+### 启用 Docker Hub 发布（一次性）
+
+Docker Hub 不认 `GITHUB_TOKEN`，必须给它自己的账号凭据；没配时 workflow 只在日志里留一条 notice 并跳过，不会失败。
+
+1. 在 Docker Hub 建一个 **Access Token**（权限选 Read & Write）。
+2. 仓库 **Settings → Secrets and variables → Actions** 里加两个 secret：
+   - `DOCKERHUB_USERNAME`：Docker Hub 用户名，例如 `motues`
+   - `DOCKERHUB_TOKEN`：上面那个 token
+3. 可选变量（Variables）`DOCKERHUB_NAMESPACE`：想让镜像归到组织号 / 别的命名空间时设它，默认等于用户名。
+4. 之后**再推一个 tag** 即可同时发布到两个 registry；想补发已经发过的版本，就重打这个 tag（先删 GitHub Release 与 tag，再在新提交上重打重推）或直接发下一个补丁版本。
+
 - 仓库是公开的，GHCR 里的包也是公开的，匿名即可拉取；如果之后把包改成私有，拉取前要先 `docker login ghcr.io -u <用户名> -p <PAT>`。
+- Docker Hub 匿名拉取有速率限制（按 IP，约 100 次 / 6 小时）；流量大的部署建议走 GHCR 或登录后拉。
 - 升级镜像后容器重启会清空房间与比分（状态只在内存里），建议挑空闲时段发布。
 - `/healthz` 返回 `version`，即镜像构建时 `package.json` 的版本；也可用 `APP_VERSION` 覆盖。
 

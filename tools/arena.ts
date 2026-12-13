@@ -8,7 +8,7 @@
  *   pnpm arena --a=src/engine --b=head --nodes=200000 --games=20   # 固定节点，可复现
  *
  * 为什么必须成对：5³ 先手胜率接近九成，不配对的话棋力差会被先手优势压成 50% 附近的噪声
- * （见 doc/ai-strength.md §11.4）。同一个开局连下两局，A/B 各执一次先手，再看分颜色胜率。
+ * 同一个开局连下两局，A/B 各执一次先手，再看分颜色胜率。
  *
  * 引擎目录约定：目录下必须有 index.ts，导出 positionFromNested / searchRoot / winLength /
  * withParams / computeMove（即 src/engine 的对外入口）。`head` 会自动把 HEAD 的 src/engine

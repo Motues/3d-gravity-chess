@@ -103,7 +103,7 @@ const SIZE_OVERRIDES: Record<number, Record<string, Partial<DifficultyProfile>>>
     medium: { budgetMs: 1200, maxDepth: 7, width: 16, nodeLimit: 500_000 },
     // 6³ 一局 100–200 手、迭代次数多，默认 0.45 经常在「下一层开不开」上踩空，
     // 时间只用到 80%。实测 0.2 平均耗时 2707 → 3263ms、完成深度 8.40 → 8.60 层
-    // （同一批 10 个固定局面、交错跑三档，见 doc/ai-strength.md §十二）。
+    // （同一批 10 个固定局面、交错跑三档实测）。
     hard: { budgetMs: 3600, maxDepth: 16, nodeLimit: 10_000_000, minIterFraction: 0.2 },
   },
 };

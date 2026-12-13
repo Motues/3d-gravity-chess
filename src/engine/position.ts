@@ -22,8 +22,7 @@
  *    这样做的好处是「某格第一次变得可落」不再需要改任何窗口状态；代价是
  *    winMoves / setupMoves 这些汇总量要按「列顶」过滤，见 creditWin 与 make。
  *  - 评估不再是「窗口里有几个能落的空位」，而是按窗口内子数计分（仍然是
- *    两级威胁 + 静态位置分 + 净窗口分）。这个口径变化用配对 A/B 验证过，
- *    见 doc/ai-strength.md §十二。
+ *    两级威胁 + 静态位置分 + 净窗口分）。这个口径变化用配对 A/B 验证过。
  */
 
 import { geometryFor, type Geometry } from './geometry';

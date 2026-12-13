@@ -24,6 +24,16 @@ interface SideOptions {
   opponentVcf?: boolean;
   /** engine 模式下是否跳过开局库。 */
   skipBook?: boolean;
+  /** engine 模式下 VCT 开关（false = 只跑 VCF）。 */
+  vct?: boolean;
+  /** 根节点 aspiration 半宽，0 = 关闭。 */
+  aspirationWindow?: number;
+  /** 置换表跨手复用代数，0 = 每次清空。 */
+  reuseTableAge?: number;
+  /** 置换表桶宽：1 = 单槽，2 = 2 路桶。 */
+  ttLanes?: number;
+  /** 全局延伸上限，0 = 不限。 */
+  forcedExtLimit?: number;
 }
 
 type EvalPatch = Record<string, number>;
@@ -118,6 +128,11 @@ function pickByEngine(
       skipBook: opts.skipBook === true,
       evalParams: params,
       opponentVcf: opts.opponentVcf,
+      vct: opts.vct,
+      aspirationWindow: opts.aspirationWindow,
+      reuseTableAge: opts.reuseTableAge,
+      ttLanes: opts.ttLanes,
+      forcedExtLimit: opts.forcedExtLimit,
       random: mulberry32(job.seed + player),
     });
     if (!move) return null;
@@ -138,6 +153,10 @@ function pickByEngine(
     lmrBackReduction: opts.lmrBackReduction,
     lmrFirst: opts.lmrFirst,
     opponentVcf: opts.opponentVcf,
+    aspirationWindow: opts.aspirationWindow,
+    reuseTableAge: opts.reuseTableAge,
+    ttLanes: opts.ttLanes,
+    forcedExtLimit: opts.forcedExtLimit,
   });
   if (result.col < 0) return null;
   if (pos.heights[result.col] >= size) throw new Error(`引擎返回了已满的列 ${result.col}`);

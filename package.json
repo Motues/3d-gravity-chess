@@ -13,6 +13,10 @@
     "test:browser": "node test/browser-smoke.mjs",
     "arena": "tsx tools/arena.ts",
     "bench:ai": "tsx tools/bench.ts",
+    "diag:stats": "tsx tools/diag/stats.ts",
+    "diag:nodes": "tsx tools/diag/ab-nodes.ts",
+    "diag:symmetry": "tsx tools/diag/symmetry.ts",
+    "check:ai": "npm run typecheck && npm test && npm run bench:ai -- budget 20 5 2500 && npm run arena -- --a=src/engine --b=head --mode=engine --games=20 --budget=2500 --quiet",
     "gen:book": "tsx tools/gen-book.ts",
     "tune:ai": "tsx tools/tune.ts",
     "check": "npm run typecheck && npm test"

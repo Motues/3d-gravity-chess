@@ -33,6 +33,11 @@ interface SideOptions {
   lmrFirst?: number;
   opponentVcf?: boolean;
   skipBook?: boolean;
+  vct?: boolean;
+  aspirationWindow?: number;
+  reuseTableAge?: number;
+  ttLanes?: number;
+  forcedExtLimit?: number;
 }
 
 interface JobSpec {
@@ -214,6 +219,34 @@ function formatDuration(ms: number): string {
   return ms >= 10_000 ? `${(ms / 1000).toFixed(0)}s` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/**
+ * McNemar 精确检验（双侧）。
+ *
+ * 每对开局下两局、交换先后手，所以「成对」是有意义的：同一开局的两次结果构成一个
+ * 匹配对。只统计 **discordant** 对（一胜一负），全胜 / 全负的对不携带信息。
+ * 用精确二项分布而不是 χ²：discordant 对数常常只有十几个，χ² 近似太松。
+ */
+function mcnemarExact(b: number, c: number): number {
+  const n = b + c;
+  if (n === 0) return 1;
+  const k = Math.min(b, c);
+  let tail = 0;
+  let comb = 1; // C(n, 0)
+  for (let i = 0; i <= k; i += 1) {
+    if (i > 0) comb = (comb * (n - i + 1)) / i;
+    tail += comb;
+  }
+  const p = tail / 2 ** n;
+  return Math.min(1, 2 * p);
+}
+
+/** 得分率 → Elo 差（logistic 模型，1 分 = 400 Elo 的十进 logit）。 */
+function eloDelta(scoreRate: number): number {
+  if (scoreRate <= 0) return -Infinity;
+  if (scoreRate >= 1) return Infinity;
+  return Math.round(-400 * Math.log10(1 / scoreRate - 1));
+}
+
 function runWorker(
   workerPath: string,
   jobs: JobSpec[],
@@ -367,6 +400,35 @@ async function main(): Promise<void> {
   const half = 1.96 * Math.sqrt((scoreRate * (1 - scoreRate)) / played);
   const pct = (value: number): string => `${(value * 100).toFixed(0)}%`;
 
+  // ---- 配对统计（McNemar）：按开局配对，只看一胜一负的对 ----
+  const byPair = new Map<number, { a: number; b: number; draw: number }>();
+  for (const result of collected) {
+    const key = result.id >> 1;
+    let slot = byPair.get(key);
+    if (!slot) {
+      slot = { a: 0, b: 0, draw: 0 };
+      byPair.set(key, slot);
+    }
+    if (result.winner === 'A') slot.a += 1;
+    else if (result.winner === 'B') slot.b += 1;
+    else slot.draw += 1;
+  }
+  let aSweep = 0;
+  let bSweep = 0;
+  let split = 0;
+  for (const slot of byPair.values()) {
+    if (slot.a === 2) aSweep += 1;
+    else if (slot.b === 2) bSweep += 1;
+    else if (slot.a === 1 && slot.b === 1) split += 1;
+  }
+  // 成对开局的设计里，只有「一边双胜」的对携带方向信息（各胜一局的对是 1:1 平手）。
+  // 于是用符号检验：H0 下「A 双胜」与「B 双胜」等概率 —— 这就是配对情形的 McNemar。
+  const pValue = mcnemarExact(aSweep, bSweep);
+  const firstRate = aFirstGames ? aFirstWins / aFirstGames : 0;
+  const secondRate = aSecondGames ? aSecondWins / aSecondGames : 0;
+  const colorHalf = (rate: number, n: number): number =>
+    n > 0 ? (1.96 * Math.sqrt((rate * (1 - rate)) / n) * 100) : 0;
+
   console.log(`\n${size}³  ${nodes > 0 ? `${nodes} 节点/手` : `${budgetMs}ms/手`}  模式 ${mode}`);
   console.log(`A = ${a.label}`);
   console.log(`B = ${b.label}`);
@@ -383,25 +445,59 @@ async function main(): Promise<void> {
     `分颜色：A 先手 ${aFirstWins}/${aFirstGames}（${pct(aFirstGames ? aFirstWins / aFirstGames : 0)}），` +
       `A 后手 ${aSecondWins}/${aSecondGames}（${pct(aSecondGames ? aSecondWins / aSecondGames : 0)}）`,
   );
+  console.log(
+    `分颜色 95% CI：先手 ±${colorHalf(firstRate, aFirstGames).toFixed(0)}pp，` +
+      `后手 ±${colorHalf(secondRate, aSecondGames).toFixed(0)}pp`,
+  );
+  console.log(
+    `配对：A 双胜 ${aSweep} 对 / B 双胜 ${bSweep} 对 / 各胜一局 ${split} 对`,
+  );
+  console.log(
+    `McNemar 符号检验（${aSweep} vs ${bSweep}）p = ${pValue.toFixed(3)}` +
+      `${pValue < 0.05 ? '（显著）' : pValue < 0.2 ? '（趋势）' : '（不显著）'}` +
+      `  等效 Elo ${eloDelta(scoreRate) >= 0 ? '+' : ''}${Number.isFinite(eloDelta(scoreRate)) ? eloDelta(scoreRate) : '∞'}`,
+  );
   console.log(`平均 ${(plies / played).toFixed(1)} 手/局`);
 
   const jsonPath = readArg('json');
+  const summary = {
+    config: { size, budgetMs, nodes, openingPlies, seed, mode, difficulty, workers: workerCount, a: a.label, b: b.label, aOpts, bOpts, aEval, bEval },
+    summary: {
+      played,
+      aWins,
+      bWins,
+      draws,
+      scoreRate,
+      halfWidth: half,
+      aFirstWins,
+      aFirstGames,
+      aSecondWins,
+      aSecondGames,
+      aSweep,
+      bSweep,
+      split,
+      mcnemarP: pValue,
+      elo: eloDelta(scoreRate),
+      elapsedMs: Math.round(elapsed),
+    },
+    games: collected,
+  };
   if (jsonPath) {
     const abs = path.resolve(jsonPath);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(
-      abs,
-      `${JSON.stringify(
-        {
-          config: { size, budgetMs, nodes, openingPlies, seed, mode, difficulty, workers: workerCount, a: a.label, b: b.label, aOpts, bOpts, aEval, bEval },
-          summary: { played, aWins, bWins, draws, scoreRate, halfWidth: half, aFirstWins, aFirstGames, aSecondWins, aSecondGames, elapsedMs: Math.round(elapsed) },
-          games: collected,
-        },
-        null,
-        2,
-      )}\n`,
-    );
+    fs.writeFileSync(abs, `${JSON.stringify(summary, null, 2)}\n`);
     console.log(`结果已写入 ${path.relative(process.cwd(), abs)}`);
+  }
+
+  // 历史归档：每次 A/B 都留一份，方便事后回滚对比（方案 F1）。
+  if (hasFlag('history')) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const label = readArg('label') ?? `${mode}-${size}cubed-${budgetMs}ms-${seed}`;
+    const dir = path.resolve('temp/arena/history');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${stamp}-${label}.json`);
+    fs.writeFileSync(file, `${JSON.stringify(summary, null, 2)}\n`);
+    console.log(`历史已归档 ${path.relative(process.cwd(), file)}`);
   }
 }
 

@@ -73,12 +73,13 @@ function pickMove(grid: Grid, size: number, player: Side, profile: DifficultyPro
     width: profile.width,
     jitter: profile.jitter,
     randomRate: profile.randomRate,
+    minIterFraction: profile.minIterFraction,
   });
   if (result.col < 0) return null;
   return [result.col % size, (result.col / size) | 0];
 }
 
-function cmdStats(samples = 12): void {
+function cmdStats(samples = 12, minIterOverride?: number): void {
   for (const size of [5, 6]) {
     const win = winLength(size);
     const rows: Array<Record<string, number | string>> = [];
@@ -89,6 +90,7 @@ function cmdStats(samples = 12): void {
     let tries = 0;
 
     const profile = profileFor(size, 'hard');
+    const minIterFraction = minIterOverride ?? profile.minIterFraction;
 
     for (let i = 0; i < samples; i += 1) {
       const grid = randomPosition(size, 8 + ((i * 5) % (size * size * 2)));
@@ -103,6 +105,7 @@ function cmdStats(samples = 12): void {
         width: profile.width,
         jitter: 0,
         randomRate: 0,
+        minIterFraction,
       });
       // 根节点捷径（一步成线 / 必堵 / 一手双杀）与被证实的必胜局都会以极浅的
       // 名义深度返回，混进来会把「平均完成深度」拉成一个没有意义的数。
@@ -125,7 +128,10 @@ function cmdStats(samples = 12): void {
       });
     }
 
-    console.log(`\n== ${size}^3 (win=${win}) hard / ${profile.budgetMs}ms / depth<=${profile.maxDepth} ==`);
+    console.log(
+      `\n== ${size}^3 (win=${win}) hard / ${profile.budgetMs}ms / depth<=${profile.maxDepth}` +
+        `${minIterFraction !== undefined ? ` / minIter=${minIterFraction}` : ''} ==`,
+    );
     console.table(rows);
     console.log(
       `avg ms ${(ms / count).toFixed(0)}  avg depth ${(depth / count).toFixed(2)}  ` +
@@ -336,13 +342,22 @@ function cmdMatch(args: string[]): void {
   console.log(`A 胜率 ${(rate * 100).toFixed(0)}% ± ${(half * 100).toFixed(0)}%`);
 }
 
+/** 从参数里读 `--name=value`（只读数字）。 */
+function flagNumber(args: string[], name: string): number | undefined {
+  const prefix = `--${name}=`;
+  const found = args.find((arg) => arg.startsWith(prefix));
+  if (!found) return undefined;
+  const value = Number(found.slice(prefix.length));
+  return Number.isFinite(value) ? value : undefined;
+}
+
 const [command, ...rest] = process.argv.slice(2);
-if (command === 'stats') cmdStats(rest[0] ? Number(rest[0]) : 12);
+if (command === 'stats') cmdStats(rest[0] ? Number(rest[0]) : 12, flagNumber(rest, 'min-iter'));
 else if (command === 'match') cmdMatch(rest);
 else if (command === 'nps') cmdNps(rest[0], rest[1], rest[2]);
 else if (command === 'budget') cmdBudget(rest[0] ? Number(rest[0]) : 20, rest[1], rest[2]);
 else
   console.log(
-    'usage: stats [n] | nps [samples] [nodes] [size] | ' +
+    'usage: stats [n] [--min-iter=f] | nps [samples] [nodes] [size] | ' +
       'match <a> <b> <games> <size> [--budget=ms] | budget [n] [size] [budgetMs]',
   );

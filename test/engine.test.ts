@@ -92,6 +92,12 @@ test('make / unmake 之后局面完全复原', () => {
       eval: pos.evaluate(1),
       heights: Array.from(pos.heights),
       cells: Array.from(pos.cells),
+      threat1: Array.from(pos.threat1),
+      threat2: Array.from(pos.threat2),
+      setup1: Array.from(pos.setup1),
+      setup2: Array.from(pos.setup2),
+      winMoves1: pos.winMoves(1),
+      winMoves2: pos.winMoves(2),
     };
 
     const played: number[] = [];
@@ -104,6 +110,16 @@ test('make / unmake 之后局面完全复原', () => {
       const col = legal[(step * 7 + 3) % legal.length];
       const player: Player = step % 2 === 0 ? 1 : 2;
       pos.make(col, player);
+      // 必杀点汇总是「列顶过滤」后的值，必须与逐列暴力数出来的一致。
+      for (const side of [1, 2] as const) {
+        let brute = 0;
+        for (let c = 0; c < size * size; c += 1) {
+          if (pos.heights[c] >= size) continue;
+          const cell = c * size + pos.heights[c];
+          if ((side === 1 ? pos.threat1[cell] : pos.threat2[cell]) > 0) brute += 1;
+        }
+        assert.equal(pos.winMoves(side), brute, `${size}^3 step=${step} p${side} winMoves 汇总`);
+      }
       played.push(col);
     }
 
@@ -122,6 +138,12 @@ test('make / unmake 之后局面完全复原', () => {
     );
     assert.deepEqual(Array.from(pos.heights), before.heights);
     assert.deepEqual(Array.from(pos.cells), before.cells);
+    assert.deepEqual(Array.from(pos.threat1), before.threat1, 'threat1 必须复原');
+    assert.deepEqual(Array.from(pos.threat2), before.threat2, 'threat2 必须复原');
+    assert.deepEqual(Array.from(pos.setup1), before.setup1, 'setup1 必须复原');
+    assert.deepEqual(Array.from(pos.setup2), before.setup2, 'setup2 必须复原');
+    assert.equal(pos.winMoves(1), before.winMoves1);
+    assert.equal(pos.winMoves(2), before.winMoves2);
   }
 });
 
@@ -241,7 +263,9 @@ test('增量威胁表与暴力重算一致（成线点 / 双杀点）', () => {
         }
         assert.equal(pos.winMoves(player), bruteWins, `${size}^3 seed=${seed} p${player} winMoves`);
 
-        // 二级：把每个窗口的「差两子、两个空位都能落」摊到空位上
+        // 二级：把每个窗口的「差两子、两个空格」摊到两个空格上。
+        // 第十二轮（P2.1）起 setup 表不再过滤「补点现在能不能落」，
+        // 精确性交给 findDoubleThreat 的 make 复核；这里按窗口记账逐格比对。
         for (let w = 0; w < geo.windowCount; w += 1) {
           let mine = 0;
           let theirs = 0;
@@ -255,15 +279,8 @@ test('增量威胁表与暴力重算一致（成线点 / 双杀点）', () => {
           }
           if (theirs > 0 || mine !== win - 2) continue;
           const [a, b] = empties;
-          const playable = (cell: number): boolean =>
-            pos.heights[(cell / size) | 0] === cell % size;
-          const colOf = (cell: number): number => (cell / size) | 0;
-          const zOf = (cell: number): number => cell % size;
-          // 在 a 落子后 b 才成为成线点：b 现在能落，或 b 正好是 a 上方那一格。
-          const reachable = (from: number, to: number): boolean =>
-            playable(to) || (colOf(to) === colOf(from) && zOf(to) === zOf(from) + 1);
-          if (playable(a) && reachable(a, b)) bruteSetup[a] += 1;
-          if (playable(b) && reachable(b, a)) bruteSetup[b] += 1;
+          bruteSetup[a] += 1;
+          bruteSetup[b] += 1;
         }
         for (let cell = 0; cell < pos.geo.cellCount; cell += 1) {
           assert.equal(

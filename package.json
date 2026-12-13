@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test test/*.test.ts",
     "test:browser": "node test/browser-smoke.mjs",
+    "arena": "tsx tools/arena.ts",
     "bench:ai": "tsx tools/bench.ts",
     "gen:book": "tsx tools/gen-book.ts",
     "tune:ai": "tsx tools/tune.ts",

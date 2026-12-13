@@ -41,6 +41,11 @@ export interface DifficultyProfile {
   /** 是否查开局库。 */
   book: boolean;
   nodeLimit: number;
+  /**
+   * 迭代加深「最后一层开不开」的时间比例（见 SearchOptions.minIterFraction）。
+   * 不填时用 searchRoot 的默认值 0.45；6³ 的局面更长、迭代更多，单独覆盖。
+   */
+  minIterFraction?: number;
 }
 
 /** 基础档位：尺寸无关的默认值（5³ 口径）。 */
@@ -90,7 +95,10 @@ const SIZE_OVERRIDES: Record<number, Record<string, Partial<DifficultyProfile>>>
   6: {
     easy: { budgetMs: 300, maxDepth: 3 },
     medium: { budgetMs: 1200, maxDepth: 7, width: 16, nodeLimit: 500_000 },
-    hard: { budgetMs: 3600, maxDepth: 16, nodeLimit: 10_000_000 },
+    // 6³ 一局 100–200 手、迭代次数多，默认 0.45 经常在「下一层开不开」上踩空，
+    // 时间只用到 80%。实测 0.2 平均耗时 2707 → 3263ms、完成深度 8.40 → 8.60 层
+    // （同一批 10 个固定局面、交错跑三档，见 doc/ai-strength.md §十二）。
+    hard: { budgetMs: 3600, maxDepth: 16, nodeLimit: 10_000_000, minIterFraction: 0.2 },
   },
 };
 
@@ -213,6 +221,7 @@ export function computeMove(input: MoveInput): AutoMove | null {
     width: profile.width,
     jitter: profile.jitter,
     randomRate: profile.randomRate,
+    minIterFraction: profile.minIterFraction,
     opponentVcf: input.opponentVcf,
   });
 

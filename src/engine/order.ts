@@ -19,16 +19,17 @@ export const setupOf = (pos: Position, player: number, cell: number): number =>
 /**
  * 窗口对排序分的贡献，下标 `己方子数 × 步长 + 对方子数`。
  *
- * 原来是内层循环里的一串 if；候选很多时（每节点 ~25 个候选 × 每个 ~10 个窗口）
- * 分支预测很容易崩，改成查表后内层只剩一次加。
+ * 两张表共用同一个「窗口键」（`Position.keys`）：`rank` 是黑方视角，
+ * `mirrored` 是白方视角。这样排序时每个窗口只剩「读键 + 查表 + 加法」，
+ * 不用再读两方子数、做一次乘法。
  */
-const RANK_CACHE = new Map<number, Int16Array>();
+const RANK_CACHE = new Map<number, { rank: Int16Array; mirrored: Int16Array }>();
 
-function rankTable(win: number): Int16Array {
-  let table = RANK_CACHE.get(win);
-  if (table) return table;
+export function rankTables(win: number): { rank: Int16Array; mirrored: Int16Array } {
+  let tables = RANK_CACHE.get(win);
+  if (tables) return tables;
   const stride = win + 1;
-  table = new Int16Array(stride * stride);
+  const rank = new Int16Array(stride * stride);
   for (let mine = 0; mine <= win; mine += 1) {
     for (let theirs = 0; theirs <= win; theirs += 1) {
       let value: number;
@@ -41,11 +42,18 @@ function rankTable(win: number): Int16Array {
       } else {
         value = mine * 10;
       }
-      table[mine * stride + theirs] = value;
+      rank[mine * stride + theirs] = value;
     }
   }
-  RANK_CACHE.set(win, table);
-  return table;
+  const mirrored = new Int16Array(stride * stride);
+  for (let mine = 0; mine <= win; mine += 1) {
+    for (let theirs = 0; theirs <= win; theirs += 1) {
+      mirrored[mine * stride + theirs] = rank[theirs * stride + mine];
+    }
+  }
+  tables = { rank, mirrored };
+  RANK_CACHE.set(win, tables);
+  return tables;
 }
 
 /**
@@ -66,18 +74,15 @@ export function orderScore(pos: Position, player: number, col: number): number {
   if (setupTheirs >= 2) return 4e7 + setupTheirs;
 
   const geo = pos.geo;
-  const win = pos.win;
-  const stride = win + 1;
-  const rank = rankTable(win);
-  const countMine = player === 1 ? pos.count1 : pos.count2;
-  const countTheirs = player === 1 ? pos.count2 : pos.count1;
+  // 两张排序表都按「窗口键」索引，直接读 Position 增量维护的 keys。
+  const rank = player === 1 ? pos.rank1 : pos.rank2;
+  const keys = pos.keys;
 
   let score = geo.staticWeight[cell] * 6 + setupMine * 4_000 + setupTheirs * 2_000;
   const start = geo.cellStart[cell];
   const end = geo.cellStart[cell + 1];
   for (let i = start; i < end; i += 1) {
-    const w = geo.cellList[i];
-    score += rank[countMine[w] * stride + countTheirs[w]];
+    score += rank[keys[geo.cellList[i]]];
   }
   return score;
 }

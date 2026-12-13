@@ -9,7 +9,7 @@ import { winLength } from './geometry';
 import { Position, positionFromNested } from './position';
 import { withParams, type EvalParams } from './params';
 import { searchRoot } from './search';
-import { vcfSearch } from './threat';
+import { vcfSearch, vctSearch } from './threat';
 import { bookLookup } from './book';
 
 export { winLength } from './geometry';
@@ -19,7 +19,8 @@ export type { EvalParams } from './params';
 export type { Position } from './position';
 export { positionFromNested } from './position';
 export { searchRoot } from './search';
-export { vcfSearch } from './threat';
+export { vcfSearch, vctSearch } from './threat';
+export { DIAG, resetDiag, setDiag } from './diag';
 
 export interface AutoMove {
   x: number;
@@ -38,6 +39,8 @@ export interface DifficultyProfile {
   randomRate: number;
   /** 是否先跑一次 VCF 威胁搜索。 */
   vcf: boolean;
+  /** 是否在 VCF 之后跑 VCT（冲击四 + 一手双杀）。 */
+  vct: boolean;
   /** 是否查开局库。 */
   book: boolean;
   nodeLimit: number;
@@ -57,6 +60,7 @@ export const PROFILES: Record<string, DifficultyProfile> = {
     jitter: 70,
     randomRate: 0.22,
     vcf: false,
+    vct: false,
     book: false,
     nodeLimit: 60_000,
   },
@@ -67,6 +71,7 @@ export const PROFILES: Record<string, DifficultyProfile> = {
     jitter: 6,
     randomRate: 0.03,
     vcf: true,
+    vct: false,
     book: false,
     nodeLimit: 350_000,
   },
@@ -77,6 +82,7 @@ export const PROFILES: Record<string, DifficultyProfile> = {
     jitter: 0,
     randomRate: 0,
     vcf: true,
+    vct: true,
     book: true,
     // 节点上限只是「慢设备兜底」：时间预算先到就按时间停。每节点成本压到
     // 0.84 µs 以后，2500ms 能算到 300 万节点，上限贴着预算会白丢时间，所以放宽。
@@ -110,7 +116,7 @@ export function profileFor(size: number, difficulty = 'medium'): DifficultyProfi
 }
 
 /** 威胁搜索配置：冲四链在 4 连里短而致命，在 5 连里稀疏，层数给得不一样。 */
-interface VcfConfig {
+interface ChainConfig {
   maxPlies: number;
   width: number;
   /** 最多占预算的多少。 */
@@ -119,10 +125,24 @@ interface VcfConfig {
   capMs: number;
 }
 
-function vcfConfigFor(win: number): VcfConfig {
+/**
+ * VCF：加置换表以后同样的层数便宜了一个数量级（重复访问 94% → 十几），
+ * 所以预算份额从 0.45 降到 0.12，把时间让给 VCT 与主搜索。
+ */
+function vcfConfigFor(win: number): ChainConfig {
   return win >= 5
-    ? { maxPlies: 12, width: 10, share: 0.4, capMs: 700 }
-    : { maxPlies: 16, width: 12, share: 0.45, capMs: 700 };
+    ? { maxPlies: 16, width: 10, share: 0.12, capMs: 400 }
+    : { maxPlies: 20, width: 12, share: 0.12, capMs: 400 };
+}
+
+/**
+ * VCT：比 VCF 多一层「一手双杀」节点，层数给得更深（去重后 24 层仍然很便宜）。
+ * 份额 0.3 是上限，实测（`tools/diag/stats.ts`）远用不到。
+ */
+function vctConfigFor(win: number): ChainConfig {
+  return win >= 5
+    ? { maxPlies: 24, width: 14, share: 0.3, capMs: 900 }
+    : { maxPlies: 28, width: 14, share: 0.3, capMs: 900 };
 }
 
 export interface MoveInput {
@@ -147,6 +167,16 @@ export interface MoveInput {
   deterministicBook?: boolean;
   /** 覆盖根节点「对手反杀」过滤（自对弈 A/B 用，默认交给引擎）。 */
   opponentVcf?: boolean;
+  /** 覆盖 VCT 开关（自对弈 A/B 用）。 */
+  vct?: boolean;
+  /** 覆盖根节点 aspiration 半宽（0 = 关）。 */
+  aspirationWindow?: number;
+  /** 覆盖置换表跨手复用代数（0 = 每次清空）。 */
+  reuseTableAge?: number;
+  /** 覆盖置换表桶宽（1 = 单槽直接映射，2 = 2 路桶）。 */
+  ttLanes?: number;
+  /** 覆盖全局「唯一封堵延伸」次数上限（0 = 不限）。 */
+  forcedExtLimit?: number;
 }
 
 const now = (): number => performance.now();
@@ -161,6 +191,21 @@ function openingColumn(size: number): number {
   const cx = Math.round(center);
   const cy = Math.round(center);
   return cy * size + cx;
+}
+
+/**
+ * 把 VCT 的「威胁热点」折算成根节点排序加分。
+ *
+ * 量级必须远小于 `orderScore` 的 1e7 档（强制手判定用的阈值），
+ * 单列上限 1800：足够把「参与过深链的列」提到安静列之前，又不会盖掉必杀/必堵。
+ */
+function hotBonus(hot: Int32Array): Int32Array {
+  const bonus = new Int32Array(hot.length);
+  for (let i = 0; i < hot.length; i += 1) {
+    const count = hot[i];
+    if (count > 0) bonus[i] = (count < 6 ? count : 6) * 300;
+  }
+  return bonus;
 }
 
 /**
@@ -195,17 +240,37 @@ export function computeMove(input: MoveInput): AutoMove | null {
   // 2. 空盘：直接占中心（不再是「没有满列就算空盘」）。
   if (pos.stones === 0) return toXY(openingColumn(size), size);
 
-  // 3. 强制胜：先做一次威胁空间搜索。
-  if (profile.vcf) {
+  // 3. 强制胜：先冲四链（便宜），再冲四 + 双杀（VCT）。
+  //    两段共用绝对 deadline，所以单步耗时上限不变（见函数头）。
+  let rootBonus: Int32Array | null = null;
+  const useVct = input.vct ?? profile.vct;
+  if (profile.vcf || useVct) {
     const vcf = vcfConfigFor(win);
     const vcfBudget = Math.min(budgetMs * vcf.share, vcf.capMs);
+    const vcfDeadline = Math.min(deadline, started + vcfBudget);
     const col = vcfSearch(pos, player, {
-      deadline: Math.min(deadline, started + vcfBudget),
-      nodeLimit: Math.max(2_000, Math.floor(profile.nodeLimit * 0.4)),
+      deadline: vcfDeadline,
+      nodeLimit: Math.max(2_000, Math.floor(profile.nodeLimit * 0.25)),
       maxPlies: vcf.maxPlies,
       width: vcf.width,
     });
     if (col >= 0) return toXY(col, size);
+
+    if (useVct) {
+      const vct = vctConfigFor(win);
+      const vctBudget = Math.min(budgetMs * vct.share, vct.capMs);
+      const hot = new Int32Array(pos.columnCount);
+      const col2 = vctSearch(pos, player, {
+        deadline: Math.min(deadline, now() + vctBudget),
+        nodeLimit: Math.max(4_000, Math.floor(profile.nodeLimit * 0.5)),
+        maxPlies: vct.maxPlies,
+        width: vct.width,
+        hot,
+      });
+      if (col2 >= 0) return toXY(col2, size);
+      // 未命中：把「参与过深链」的列变成根节点排序加分（不改变任何判定阈值）。
+      rootBonus = hotBonus(hot);
+    }
   }
 
   // 4. 主搜索。预算可能被前两段吃掉，这里保证它至少还有一点点时间，
@@ -223,6 +288,11 @@ export function computeMove(input: MoveInput): AutoMove | null {
     randomRate: profile.randomRate,
     minIterFraction: profile.minIterFraction,
     opponentVcf: input.opponentVcf,
+    rootBonus,
+    aspirationWindow: input.aspirationWindow,
+    reuseTableAge: input.reuseTableAge,
+    ttLanes: input.ttLanes,
+    forcedExtLimit: input.forcedExtLimit,
   });
 
   if (result.col < 0 || result.col >= pos.columnCount) return null;

@@ -12,6 +12,7 @@ import { winLength } from '../src/engine';
 import { geometryFor } from '../src/engine/geometry';
 import { positionFromNested } from '../src/engine/position';
 import { findDoubleThreat, searchRoot } from '../src/engine/search';
+import { vcfSearch, vctSearch } from '../src/engine/threat';
 import { bookEntry, bookLookup, hasBook, transformColumn } from '../src/engine/book';
 import { BOOK_DATA } from '../src/engine/book-data';
 
@@ -413,4 +414,161 @@ test('近分带重搜：备选分数都在带宽内、都标成精确，且落�
   }
 
   assert.ok(checked > 0, '应当至少有一个局面跑出多备选');
+});
+
+/**
+ * aspiration 窗口只影响「每层从多宽的窗口开始」，不能影响结论。
+ *
+ * 做法：把搜索限制在固定深度（不撞节点上限、不撞时间上限），三种窗口配置必须
+ * 给出同样的着法与分数。窗口过窄时引擎会放大重搜，最终仍然收敛到同一个值 ——
+ * 这条断言就是方案 §8.8 说的「partial 层与 aspiration 混用」的守门员。
+ */
+test('aspiration 窗口不改变「搜完同一深度」的结论', () => {
+  const size = 5;
+  const win = winLength(size);
+  const windows = [0, 25, 2000];
+  let checked = 0;
+  for (let seed = 1; seed <= 6; seed += 1) {
+    const grid = randomGrid(size, 6, seed);
+    if (!grid) continue;
+    const pos = positionFromNested(grid, size, win);
+    if (pos.winMoves(1) > 0 || pos.winMoves(2) > 0) continue;
+    const player: Player = pos.stones % 2 === 0 ? 1 : 2;
+    const results = windows.map((aspirationWindow) =>
+      searchRoot(pos, player, {
+        deadline: performance.now() + 120_000,
+        budgetMs: 120_000,
+        nodeLimit: 6_000_000,
+        maxDepth: 4,
+        width: 12,
+        jitter: 0,
+        randomRate: 0,
+        reuseTableAge: 0,
+        aspirationWindow,
+      }),
+    );
+    if (results.some((result) => result.depth < 4 || Math.abs(result.score) > 1e6)) continue;
+    checked += 1;
+    for (let i = 1; i < results.length; i += 1) {
+      assert.equal(
+        results[i].score,
+        results[0].score,
+        `seed=${seed} 窗口 ${windows[i]} 的分数与窗口 ${windows[0]} 不一致`,
+      );
+      assert.equal(
+        results[i].col,
+        results[0].col,
+        `seed=${seed} 窗口 ${windows[i]} 的着法与窗口 ${windows[0]} 不一致`,
+      );
+    }
+  }
+  assert.ok(checked > 0, '应当至少有一个局面能搜完 4 层');
+});
+
+/** 2 路桶与单槽直接映射在完整深度下必须给出同样的结论。 */
+test('置换表桶宽不影响完整深度下的结论', () => {
+  const size = 5;
+  const win = winLength(size);
+  let checked = 0;
+  for (let seed = 11; seed <= 16; seed += 1) {
+    const grid = randomGrid(size, 5, seed);
+    if (!grid) continue;
+    const pos = positionFromNested(grid, size, win);
+    if (pos.winMoves(1) > 0 || pos.winMoves(2) > 0) continue;
+    const player: Player = pos.stones % 2 === 0 ? 1 : 2;
+    const options = {
+      deadline: performance.now() + 120_000,
+      budgetMs: 120_000,
+      nodeLimit: 6_000_000,
+      maxDepth: 4,
+      width: 12,
+      jitter: 0,
+      randomRate: 0,
+      reuseTableAge: 0,
+      aspirationWindow: 0,
+    };
+    const wide = searchRoot(pos, player, { ...options, ttLanes: 2 });
+    const single = searchRoot(pos, player, { ...options, ttLanes: 1 });
+    if (wide.depth < 4 || single.depth < 4) continue;
+    checked += 1;
+    assert.equal(single.score, wide.score, `seed=${seed} 单槽与 2 路桶的分数不一致`);
+    assert.equal(single.col, wide.col, `seed=${seed} 单槽与 2 路桶的着法不一致`);
+  }
+  assert.ok(checked > 0, '应当至少有一个局面能搜完 4 层');
+});
+
+/**
+ * VCF / VCT 返回的着法必须真的是「强制手」：
+ *  - 列必须合法；
+ *  - 落下后要么直接成线，要么至少有一个成线点，且对手没有任何成线点。
+ */
+test('VCF / VCT 命中的着法都是真威胁（不送对手先赢）', () => {
+  const size = 5;
+  const win = winLength(size);
+  const limits = { deadline: 0, nodeLimit: 400_000, maxPlies: 20, width: 12 };
+  let hits = 0;
+  for (let seed = 1; seed <= 80; seed += 1) {
+    const grid = randomGrid(size, 4 + (seed % 20), seed);
+    if (!grid) continue;
+    const pos = positionFromNested(grid, size, win);
+    for (const player of [1, 2] as const) {
+      const vcf = vcfSearch(pos, player, { ...limits, deadline: performance.now() + 200 });
+      const vct = vctSearch(pos, player, { ...limits, deadline: performance.now() + 200 });
+      for (const [kind, col] of [['vcf', vcf], ['vct', vct]] as const) {
+        if (col < 0) continue;
+        hits += 1;
+        assert.ok(col >= 0 && col < pos.columnCount, `${kind} seed=${seed} 列号越界`);
+        assert.ok(pos.heights[col] < size, `${kind} seed=${seed} 返回了已满的列`);
+        const won = pos.make(col, player);
+        if (kind === 'vcf' || won) {
+          assert.ok(
+            won || pos.winMoves(player) >= 1,
+            `${kind} seed=${seed} 落子后既没成线也没有成线点`,
+          );
+        }
+        // 已经成线就结束了（此时对手有几个成线点都无所谓）。
+        if (!won) {
+          assert.equal(
+            pos.winMoves(3 - player),
+            0,
+            `${kind} seed=${seed} 落子后把成线点送给了对手`,
+          );
+        }
+        pos.unmake(col, player);
+      }
+    }
+  }
+  assert.ok(hits > 0, '样本里应当出现强制链命中');
+});
+
+/**
+ * 强制链置换表只做剪枝，不能改变结论（含「无必胜」这种否定结论）。
+ *
+ * 这里刻意把层数压到 8、宽度压到 8：两层搜索都必须**跑完**，
+ * 否则「没算完 → 返回 -1」会被误读成「没有必胜」（见方案 §8.3 的排查项）。
+ */
+test('VCF 置换表不改变结论', () => {
+  const size = 5;
+  const win = winLength(size);
+  let compared = 0;
+  let wins = 0;
+  for (let seed = 1; seed <= 60; seed += 1) {
+    const grid = randomGrid(size, 4 + (seed % 18), seed);
+    if (!grid) continue;
+    const pos = positionFromNested(grid, size, win);
+    for (const player of [1, 2] as const) {
+      const base = { deadline: 0, nodeLimit: 10_000_000, maxPlies: 8, width: 8 };
+      const plain = vcfSearch(pos, player, { ...base, deadline: performance.now() + 10_000, tableBits: 0 });
+      const hashed = vcfSearch(pos, player, { ...base, deadline: performance.now() + 10_000 });
+      compared += 1;
+      if (plain >= 0) wins += 1;
+      assert.equal(
+        hashed >= 0,
+        plain >= 0,
+        `seed=${seed} 玩家 ${player}：置换表把「${plain >= 0 ? '有胜' : '无胜'}」判成了「${hashed >= 0 ? '有胜' : '无胜'}」`,
+      );
+    }
+  }
+  assert.ok(compared > 0);
+  assert.ok(wins > 0, '样本里应当出现若干必胜');
 });

@@ -19,9 +19,15 @@
 
 import type { Position } from './position';
 import { WIN_SCORE } from './position';
-import { orderScore, setupOf, threatOf } from './order';
+import { findDoubleThreat, legalColumns, orderScore, soleWinColumn, threatOf } from './order';
 import { vcfSearch } from './threat';
+import { DIAG } from './diag';
 
+/**
+ * `findDoubleThreat` 与 `soleWinColumn` 的实现搬到 `order.ts` 了（VCT 也要用同一套），
+ * 这里继续 re-export，`tools/` 与测试的 import 路径不变。
+ */
+export { findDoubleThreat, soleWinColumn } from './order';
 export { orderScore } from './order';
 
 export interface SearchOptions {
@@ -71,6 +77,39 @@ export interface SearchOptions {
   lmrBackReduction?: number;
   /** 从第几个候选开始降深（含），默认 3。sin-ai.js 取 6。 */
   lmrFirst?: number;
+  /**
+   * 根节点 aspiration 窗口的初始半宽（分），**默认 0 = 关闭**。
+   *
+   * 开着时窗口按 4 倍放大，最多重搜 2 次后退回全窗；放大到超过 `aspirationLimit`
+   * 也直接退回全窗。
+   *
+   * **默认关掉**，因为两条独立量法都没赚到（doc/ai-strength.md §十三）：
+   * 固定 40 万节点下完成深度 8.4（开）vs 8.6（关）；100 局 400ms 配对
+   * 关窗一方 51% ± 10。（窗口在这里不划算的原因：本搜索的根着法排序已经由
+   * TT/杀手/历史+VCT 热点决定，层间分数波动远大于 25 分。）
+   */
+  aspirationWindow?: number;
+  /** aspiration 窗口放大上限（分），超过就退回全窗，默认 2000。 */
+  aspirationLimit?: number;
+  /**
+   * 置换表跨搜索复用几代，默认 1（上一手写下的条目还能用）。
+   * 0 = 每次搜索只用本次写入的条目（旧行为）。
+   */
+  reuseTableAge?: number;
+  /** 每个桶的槽数：2 = 2 路桶（默认），1 = 单槽直接映射（旧行为，A/B 用）。 */
+  ttLanes?: number;
+  /**
+   * 根节点每列的排序加分（由强制链搜索的「威胁热点」算出，长度 = columnCount）。
+   * 只影响根节点候选顺序，不改任何判定阈值；必须远小于 orderScore 的 1e7 档位。
+   */
+  rootBonus?: Int32Array | null;
+  /**
+   * 全局「唯一封堵延伸」次数上限，默认 0 = 不限（与旧行为一致）。
+   *
+   * 原来是单条路径限 8 次（`MAX_FORCED_EXT`），多条链叠加时没有总上限。
+   * 实测 2500ms 下没有出现超预算手，所以默认不开；慢设备或节点预算收紧时再启用。
+   */
+  forcedExtLimit?: number;
 }
 
 /** 根节点某个着法在最后一层完整迭代里的分数。 */
@@ -110,10 +149,20 @@ const FILTER_WIDTH = 8;
 const FILTER_NODES = 3_000;
 
 /**
- * 置换表：定长数组 + 恒定替换，避免每步分配与 GC。
+ * 置换表：**2 路桶 + 深度优先替换 + 世代老化**。
  *
- * `clear()` 只推进 epoch，不再 `fill(0)` 整张表；`stamps` 的初值是 0，
- * 与任何 epoch 都不相等，所以「刚分配」和「刚清空」都是干净状态。
+ * 方案调研（`doc/ai-optimization-plan.md` §3.2）与 `tools/diag/stats.ts` 给出三条硬事实：
+ *  - 命中率 21.2%，而同键 lock 冲突 0.00% → 「64 位键不够宽」的猜想是错的；
+ *  - 槽位上是别的键 33.7%、写入时顶掉活条目 42.2% → 纯粹是容量 / 替换策略问题；
+ *  - 一次搜索 274 万节点写 2^18 个槽 → 每个槽平均被写 10 次。
+ *
+ * 于是改成：每个桶两个槽，新条目优先占空槽、其次更新同键，最后才顶掉
+ * 「深度更浅、同样浅则更旧」的那个。桶数不变（`mask` 不变），槽数翻倍。
+ *
+ * 世代：`newSearch()` 只把 `epoch += 1`。`age = 1` 时上一手写下的条目还能用
+ * （跨手复用，B2），`age = 0` 就退回「每次搜索清零」的老行为。跨世代命中时
+ * **杀棋分一律不用**：`score ± ply` 是相对各自根节点的距离，跨根复用会算出
+ * 错误的手数（见方案 §8.7）。
  */
 class TranspositionTable {
   private readonly keys: Int32Array;
@@ -127,10 +176,15 @@ class TranspositionTable {
   private readonly stamps: Int32Array;
   private readonly mask: number;
   private epoch = 1;
+  /** 允许复用的世代跨度：0 = 只用本次搜索写入的条目。 */
+  age = 1;
+  /** 每个桶的槽数：2 = 2 路桶（默认），1 = 退回单槽直接映射（A/B 用）。 */
+  lanes = 2;
 
   constructor(bits: number) {
-    const size = 1 << bits;
-    this.mask = size - 1;
+    const buckets = 1 << bits;
+    this.mask = buckets - 1;
+    const size = buckets * 2;
     this.keys = new Int32Array(size);
     this.locks = new Int32Array(size);
     this.depths = new Int8Array(size);
@@ -140,8 +194,8 @@ class TranspositionTable {
     this.stamps = new Int32Array(size);
   }
 
-  /** O(1)：只推进 epoch，老条目自动作废。 */
-  clear(): void {
+  /** 新的一次搜索：只推进世代，老条目按 `age` 自然过期。 */
+  newSearch(): void {
     // epoch 从 1 起算、Int32 上限 2^31-1，实际对局永远到不了；真到了就整表归零重来。
     if (this.epoch >= 0x7fff_ff00) {
       this.stamps.fill(0);
@@ -151,16 +205,32 @@ class TranspositionTable {
     this.epoch += 1;
   }
 
-  /** 槽位是否存着「本 epoch 的、这个 key 的」条目。 */
-  private live(slot: number, key: number, lock: number): boolean {
-    return (
-      this.stamps[slot] === this.epoch && this.keys[slot] === key && this.locks[slot] === lock
-    );
+  /** 硬清空（近分带重搜要用「只剩本次写入条目」的表）。 */
+  hardClear(): void {
+    this.stamps.fill(0);
+    this.epoch = 1;
+  }
+
+  /** 槽位是否可用：非空且还没过保质期。 */
+  private fresh(slot: number): boolean {
+    const stamp = this.stamps[slot];
+    return stamp !== 0 && this.epoch - stamp <= this.age;
+  }
+
+  /** 该槽是不是「本世代写的」（杀棋分只有本世代才可信）。 */
+  private sameEpoch(slot: number): boolean {
+    return this.stamps[slot] === this.epoch;
   }
 
   probeMove(key: number, lock: number): number {
-    const slot = key & this.mask;
-    return this.live(slot, key, lock) ? this.moves[slot] : -1;
+    const base = (key & this.mask) << 1;
+    for (let i = 0; i < this.lanes; i += 1) {
+      const slot = base + i;
+      if (this.fresh(slot) && this.keys[slot] === key && this.locks[slot] === lock) {
+        return this.moves[slot];
+      }
+    }
+    return -1;
   }
 
   /** 命中且深度足够时返回分数，否则返回 null。 */
@@ -172,18 +242,71 @@ class TranspositionTable {
     beta: number,
     ply: number,
   ): number | null {
-    const slot = key & this.mask;
-    if (!this.live(slot, key, lock)) return null;
-    if (this.depths[slot] < depth) return null;
+    const base = (key & this.mask) << 1;
+    const stats = DIAG.on ? DIAG.tt : null;
+    if (stats) stats.probe += 1;
+
+    let slot = -1;
+    let sawEmpty = false;
+    let sawOtherKey = false;
+    let sawLock = false;
+    for (let i = 0; i < this.lanes; i += 1) {
+      const s = base + i;
+      if (!this.fresh(s)) {
+        sawEmpty = true;
+        continue;
+      }
+      if (this.keys[s] !== key) {
+        sawOtherKey = true;
+        continue;
+      }
+      if (this.locks[s] !== lock) {
+        sawLock = true;
+        continue;
+      }
+      slot = s;
+      break;
+    }
+    if (slot < 0) {
+      // 每个 probe 只记一个「没命中」的原因，比例才可比（桶里两个槽都不同时算「别键」）。
+      if (stats) {
+        if (sawOtherKey) stats.missKey += 1;
+        else if (sawLock) stats.missLock += 1;
+        else if (sawEmpty) stats.missEmpty += 1;
+      }
+      return null;
+    }
+    if (this.depths[slot] < depth) {
+      if (stats) stats.shallow += 1;
+      return null;
+    }
+    // 跨世代复用：杀棋分的手数是相对上一次搜索的根算的，不能直接用。
+    if (!this.sameEpoch(slot) && Math.abs(this.scores[slot]) > WIN_SCORE / 2) {
+      if (stats) stats.shallow += 1;
+      return null;
+    }
 
     let score = this.scores[slot];
     if (score > WIN_SCORE / 2) score -= ply;
     else if (score < -WIN_SCORE / 2) score += ply;
 
     const flag = this.flags[slot];
-    if (flag === FLAG_EXACT) return score;
-    if (flag === FLAG_LOWER) return score >= beta ? score : null;
-    return score <= alpha ? score : null;
+    if (flag === FLAG_EXACT) {
+      if (stats) stats.hit += 1;
+      return score;
+    }
+    if (flag === FLAG_LOWER) {
+      if (score >= beta) {
+        if (stats) stats.hit += 1;
+        return score;
+      }
+      return null;
+    }
+    if (score <= alpha) {
+      if (stats) stats.hit += 1;
+      return score;
+    }
+    return null;
   }
 
   store(
@@ -195,27 +318,66 @@ class TranspositionTable {
     move: number,
     ply: number,
   ): void {
-    const slot = key & this.mask;
+    const base = (key & this.mask) << 1;
+    const stats = DIAG.on ? DIAG.tt : null;
+    if (stats) stats.store += 1;
+
+    // 1) 同键就地更新；2) 有空槽就占；3) 否则顶掉「更浅 / 更旧」的那个。
+    let target = -1;
+    for (let i = 0; i < this.lanes; i += 1) {
+      const s = base + i;
+      if (this.fresh(s) && this.keys[s] === key && this.locks[s] === lock) {
+        target = s;
+        break;
+      }
+    }
+    if (target < 0) {
+      for (let i = 0; i < this.lanes; i += 1) {
+        if (!this.fresh(base + i)) {
+          target = base + i;
+          break;
+        }
+      }
+    }
+    if (target < 0) {
+      const a = base;
+      const b = base + 1;
+      const takeA =
+        this.lanes === 1 ||
+        this.depths[a] < this.depths[b] ||
+        (this.depths[a] === this.depths[b] && this.stamps[a] <= this.stamps[b]);
+      target = takeA ? a : b;
+    }
+
+    if (stats) {
+      if (this.fresh(target)) {
+        if (this.keys[target] === key && this.locks[target] === lock) stats.deepen += 1;
+        else stats.replace += 1;
+      }
+    }
+
     let stored = score;
     if (score > WIN_SCORE / 2) stored = score + ply;
     else if (score < -WIN_SCORE / 2) stored = score - ply;
 
-    this.keys[slot] = key;
-    this.locks[slot] = lock;
-    this.depths[slot] = depth;
-    this.flags[slot] = flag;
-    this.scores[slot] = stored;
-    this.moves[slot] = move;
-    this.stamps[slot] = this.epoch;
+    this.keys[target] = key;
+    this.locks[target] = lock;
+    this.depths[target] = depth;
+    this.flags[target] = flag;
+    this.scores[target] = stored;
+    this.moves[target] = move;
+    this.stamps[target] = this.epoch;
   }
 }
 
 const TT_CACHE = new Map<number, TranspositionTable>();
 
 /**
- * 每个尺寸一份表，浏览器与服务端共用。5³ 2^18 条约 5 MB、6³ 2^19 条约 10 MB
- * （每槽 20 字节：两个键 + 深度 + 标记 + 分数 + 着法 + 时间戳）：
- * 单步几百万节点，2^17 的 131k 条在 400ms 内就会被冲掉，命中率是白送的。
+ * 每个尺寸一份表，浏览器与服务端共用。
+ *
+ * 2 路桶把槽数翻倍：5³ 2^18 桶 × 2 槽 = 524 288 条 ≈ 10 MB，
+ * 6³ 2^19 桶 × 2 槽 ≈ 21 MB（每槽 20 字节：两个键 + 深度 + 标记 + 分数 + 着法 + 时间戳）。
+ * 移动端吃紧时把位数降一位即可回到改造前的内存量（桶数减半、槽数不变）。
  */
 function tableFor(size: number): TranspositionTable {
   let table = TT_CACHE.get(size);
@@ -247,49 +409,12 @@ interface Context {
   safeBuf: Int32Array;
   killers: Int32Array;
   history: Int32Array;
-}
-
-function legalColumns(pos: Position, out: Int32Array): number {
-  let n = 0;
-  for (let col = 0; col < pos.columnCount; col += 1) {
-    if (pos.heights[col] < pos.size) out[n++] = col;
-  }
-  return n;
-}
-
-/** 找出对手唯一的成线点所在列；没有返回 -1（只在 winMoves === 1 时才需要扫）。 */
-function soleWinColumn(pos: Position, player: number): number {
-  for (let col = 0; col < pos.columnCount; col += 1) {
-    if (pos.heights[col] >= pos.size) continue;
-    const cell = col * pos.size + pos.heights[col];
-    if (threatOf(pos, player, cell) > 0) return col;
-  }
-  return -1;
-}
-
-/**
- * 一手能造出两个不同成线点（对手堵不过来）的落点；没有返回 -1。
- *
- * setup 表已经筛掉「造不出成线点」的格子，剩下的候选通常只有零到一个；
- * 这里再做一次精确复核，避免「两个窗口共用同一个补点」的误判。
- *
- * 还要排除一种假双杀：我这一手把列顶抬高，可能让**对手**的成线点第一次变得可落
- * ——这时对手在我们造出双杀之前就已经赢了，这一手根本不算威胁。
- * （调用方只能保证落子前对手没有成线点，落子后有没有必须自己查。）
- */
-export function findDoubleThreat(pos: Position, player: number): number {
-  if (pos.doubleSetupMoves(player) === 0) return -1;
-  const size = pos.size;
-  for (let col = 0; col < pos.columnCount; col += 1) {
-    if (pos.heights[col] >= size) continue;
-    const cell = col * size + pos.heights[col];
-    if (setupOf(pos, player, cell) < 2) continue;
-    pos.make(col, player);
-    const doubleThreat = pos.winMoves(player) >= 2 && pos.winMoves(3 - player) === 0;
-    pos.unmake(col, player);
-    if (doubleThreat) return col;
-  }
-  return -1;
+  /** 根节点每列的排序加分（强制链热点），可为 null。 */
+  rootBonus: Int32Array | null;
+  /** 全局延伸次数上限（0 = 不限）。 */
+  forcedExtLimit: number;
+  /** 已经用掉的延伸次数。 */
+  forcedExt: number;
 }
 
 function selectMoves(
@@ -308,6 +433,11 @@ function selectMoves(
     // 后面加上的 tt / 杀手 / 历史奖励都远小于 1e7，所以排完序还能用分数本身判定。
     let score = orderScore(pos, player, col);
     if (col === ttMove) score += 5e5;
+    // 根节点的强链热点：只加在候选顺序上，量级远小于 1e7（不影响强制手判定）。
+    if (ply === 0) {
+      const bonus = ctx.rootBonus;
+      if (bonus !== null) score += bonus[col];
+    }
     const killer = ctx.killers[ply * 2];
     if (col === killer) score += 1e4;
     else if (col === ctx.killers[ply * 2 + 1]) score += 5e3;
@@ -347,6 +477,7 @@ function quiesce(
   ctx: Context,
 ): number {
   ctx.nodes += 1;
+  if (DIAG.on) DIAG.search.quiesce += 1;
   if ((ctx.nodes & 255) === 0) {
     if (ctx.nodes > ctx.nodeLimit || now() > ctx.deadline) {
       ctx.stop = true;
@@ -441,8 +572,15 @@ function negamax(
 
   // 唯一封堵不消耗深度：强制链要继续算下去，不能交给叶子的静态搜索。
   const extend = forced && ext < MAX_FORCED_EXT && ply + 1 < ctx.maxPly;
-  const childDepth = extend ? depth : depth - 1;
-  const childExt = extend ? ext + 1 : ext;
+  // 全局延伸预算（默认不限）：多条强制链叠加时，单路径的 8 次限制管不住总量。
+  const extendLeft =
+    extend && (ctx.forcedExtLimit === 0 || ctx.forcedExt < ctx.forcedExtLimit);
+  const childDepth = extendLeft ? depth : depth - 1;
+  const childExt = extendLeft ? ext + 1 : ext;
+  if (extendLeft) {
+    ctx.forcedExt += 1;
+    if (DIAG.on) DIAG.search.forcedExt += 1;
+  }
 
   const alphaOrig = alpha;
   let best = -Infinity;
@@ -464,8 +602,10 @@ function negamax(
         if (reduction >= childDepth) reduction = childDepth - 1;
       }
       const reduced = childDepth - reduction;
+      if (reduction > 0 && DIAG.on) DIAG.search.lmr += 1;
       score = -negamax(pos, opp, reduced, -alpha - 1, -alpha, ply + 1, childExt, ctx);
       if (reduction > 0 && score > alpha && !ctx.stop) {
+        if (DIAG.on) DIAG.search.lmrResearch += 1;
         score = -negamax(pos, opp, childDepth, -alpha - 1, -alpha, ply + 1, childExt, ctx);
       }
       if (score > alpha && score < beta && !ctx.stop) {
@@ -504,7 +644,9 @@ function negamax(
 /** 根节点搜索；返回最佳列。 */
 export function searchRoot(pos: Position, player: number, options: SearchOptions): SearchResult {
   const tt = tableFor(pos.size);
-  tt.clear();
+  tt.age = options.reuseTableAge ?? 1;
+  tt.lanes = options.ttLanes === 1 ? 1 : 2;
+  tt.newSearch();
 
   // 要跑「近分带重搜」时，先给主搜索压一段预算出来，别把时间用光。
   // 带宽很窄时这一轮几乎全是「快速失败」，用不了多少时间。
@@ -539,6 +681,9 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
     safeBuf: new Int32Array(pos.columnCount),
     killers: new Int32Array(2 * maxPly),
     history: new Int32Array(pos.geo.cellCount),
+    rootBonus: options.rootBonus ?? null,
+    forcedExtLimit: options.forcedExtLimit ?? 0,
+    forcedExt: 0,
   };
 
   const legal = new Int32Array(pos.columnCount);
@@ -658,6 +803,9 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
   let lastIterMs = 0;
   let prevIterMs = 0;
   const iterScores: RootScore[] = [];
+  /** aspiration 初始半宽：0 = 关闭（每层全窗，旧行为）。 */
+  const baseWindow = options.aspirationWindow ?? 0;
+  const windowLimit = options.aspirationLimit ?? 2000;
 
   for (let depth = 1; depth <= options.maxDepth; depth += 1) {
     if (depth > 1) {
@@ -669,50 +817,87 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
     }
     const iterStart = now();
 
+    // aspiration：用上一层的分数做中心。窗口只在本层内放大，成功/失败后都复位。
+    let depthWindow = baseWindow;
     let alpha = -Infinity;
     let localBest = -1;
     let localScore = -Infinity;
     let completed = 0;
     let complete = true;
-    iterScores.length = 0;
+    let lo = -Infinity;
+    let hi = Infinity;
+    /** i=0（上一层最佳手）这一轮的分数是否精确 —— 截断时敢不敢采用就靠它。 */
+    let firstExact = false;
 
-    for (let i = 0; i < width; i += 1) {
-      const col = ordered[i];
-      const alphaBefore = alpha;
-      const won = pos.make(col, player);
-      let score: number;
-      if (won) {
-        score = WIN_SCORE - 1;
-      } else if (i === 0) {
-        score = -negamax(pos, 3 - player, depth - 1, -Infinity, -alpha, 1, 0, ctx);
-      } else {
-        score = -negamax(pos, 3 - player, depth - 1, -alpha - 1, -alpha, 1, 0, ctx);
-        if (score > alpha && !ctx.stop) {
-          score = -negamax(pos, 3 - player, depth - 1, -Infinity, -alpha, 1, 0, ctx);
+    for (let attempt = 0; ; attempt += 1) {
+      const windowed = depth > 1 && depthWindow > 0 && reached === depth - 1 && bestScore > -Infinity;
+      lo = windowed ? bestScore - depthWindow : -Infinity;
+      hi = windowed ? bestScore + depthWindow : Infinity;
+      alpha = lo;
+      localBest = -1;
+      localScore = -Infinity;
+      completed = 0;
+      complete = true;
+      firstExact = !windowed;
+      iterScores.length = 0;
+
+      for (let i = 0; i < width; i += 1) {
+        const col = ordered[i];
+        const alphaBefore = alpha;
+        const won = pos.make(col, player);
+        let score: number;
+        if (won) {
+          score = WIN_SCORE - 1;
+        } else if (i === 0) {
+          score = -negamax(pos, 3 - player, depth - 1, -hi, -alpha, 1, 0, ctx);
+        } else {
+          score = -negamax(pos, 3 - player, depth - 1, -alpha - 1, -alpha, 1, 0, ctx);
+          if (score > alpha && score < hi && !ctx.stop) {
+            score = -negamax(pos, 3 - player, depth - 1, -hi, -alpha, 1, 0, ctx);
+          }
         }
-      }
-      pos.unmake(col, player);
+        pos.unmake(col, player);
 
-      if (ctx.stop) {
-        complete = false;
-        break;
+        if (ctx.stop) {
+          complete = false;
+          break;
+        }
+
+        completed = i + 1;
+        if (i === 0) {
+          // 落在窗口内才是精确值；等于边界说明这一轮 fail low / fail high。
+          firstExact = won || (score > lo && score < hi);
+        }
+        iterScores.push({
+          col,
+          score,
+          exact: won || (i === 0 ? firstExact : score > alphaBefore && score < hi),
+        });
+        const jitter = options.jitter > 0 ? (Math.random() * 2 - 1) * options.jitter : 0;
+        if (score + jitter > localScore) {
+          localScore = score + jitter;
+          localBest = col;
+        }
+        if (score > alpha) alpha = score;
       }
 
-      completed = i + 1;
-      iterScores.push({ col, score, exact: won || i === 0 || score > alphaBefore });
-      const jitter = options.jitter > 0 ? (Math.random() * 2 - 1) * options.jitter : 0;
-      if (score + jitter > localScore) {
-        localScore = score + jitter;
-        localBest = col;
+      // 截断：不再折腾窗口，交给下面的「部分层」判定。
+      if (!complete || !windowed) break;
+      // fail low / fail high：放大窗口重搜本层（最多 2 次，超限退回全窗）。
+      if (alpha > lo && alpha < hi) break;
+      if (DIAG.on) {
+        DIAG.search.aspRetry += 1;
+        DIAG.search.aspFail += 1;
       }
-      if (score > alpha) alpha = score;
+      depthWindow *= 4;
+      if (attempt >= 1 || depthWindow > windowLimit) depthWindow = 0;
     }
 
     if (!complete) {
-      // 这一层被时间截断。只有在「旧最佳（i=0，完整窗口）已经搜完、且至少完成两个
-      // 根着法」时才敢采用：此时 localBest 的分数是同一层的精确值（其余的分数只会
-      // 是上界），不会比上一层的结论更差。i=0 都没搜完就整层丢弃。
-      if (completed >= 2 && localBest >= 0 && localBest !== best) {
+      // 这一层被时间截断。只有「旧最佳手这一轮的分数精确、且至少完成两个根着法」
+      // 时才敢采用：此时 localBest 的分数是同一层的精确值（其余的分数只会是上界），
+      // 不会比上一层的结论更差。i=0 都没搜完、或者窗口把它截成界值，就整层丢弃。
+      if (completed >= 2 && localBest >= 0 && localBest !== best && firstExact) {
         best = localBest;
         bestScore = localScore;
         partial = true;
@@ -754,7 +939,7 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
     const mainNodes = ctx.nodes;
     ctx.nodes = 0;
     // 置换表里可能有「更深那层」留下的条目，混进来会让分数不可比，先清空。
-    ctx.tt.clear();
+    ctx.tt.hardClear();
     const floor = completeBest - band;
     const refined: RootScore[] = [];
     for (let i = 0; i < width; i += 1) {

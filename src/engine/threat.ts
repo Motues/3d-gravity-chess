@@ -7,7 +7,7 @@
  */
 
 import type { Position } from './position';
-import { countThreats, orderScore } from './search';
+import { orderScore } from './order';
 
 export interface VcfLimits {
   deadline: number;
@@ -82,7 +82,7 @@ function vcf(pos: Position, side: number, plies: number, ctx: VcfContext): numbe
   for (let i = 0; i < n; i += 1) {
     const col = legal[i];
     pos.make(col, side);
-    const created = countThreats(pos, side);
+    const created = pos.winMoves(side);
     pos.unmake(col, side);
     if (created > 0) {
       candidate[count] = col;
@@ -100,12 +100,12 @@ function vcf(pos: Position, side: number, plies: number, ctx: VcfContext): numbe
     pos.make(col, side);
 
     // 对手能立刻成线：这一手威胁不成立。
-    if (countThreats(pos, opp) > 0) {
+    if (pos.winMoves(opp) > 0) {
       pos.unmake(col, side);
       continue;
     }
 
-    const mine = countThreats(pos, side);
+    const mine = pos.winMoves(side);
     if (mine >= 2) {
       // 两个成线点，对手堵不住。
       pos.unmake(col, side);

@@ -31,9 +31,9 @@ export interface Geometry {
   /** 所有窗口首尾相接：窗口 w 的第 k 格是 windows[w * win + k]。 */
   readonly windows: Int16Array;
   readonly windowCount: number;
-  /** 与 windows 平行：每格所属的列号与层号（省掉热路径里的除法取模）。 */
-  readonly windowCol: Uint8Array;
-  readonly windowZ: Uint8Array;
+  /** 每格属于哪一列、哪一层（省掉热路径里的除法取模）。 */
+  readonly cellCol: Uint8Array;
+  readonly cellZ: Uint8Array;
   /** 每格所属窗口在 cellList 里的区间 [cellStart[c], cellStart[c + 1])。 */
   readonly cellStart: Int32Array;
   readonly cellList: Int32Array;
@@ -110,12 +110,11 @@ export function geometryFor(size: number, win = winLength(size)): Geometry {
 
   // 4. 静态位置分：靠近底面中心、层号低的格子略优。
   const staticWeight = new Float32Array(cellCount);
-  const windowCol = new Uint8Array(windows.length);
-  const windowZ = new Uint8Array(windows.length);
-  for (let i = 0; i < windows.length; i += 1) {
-    const cell = windows[i];
-    windowCol[i] = (cell / size) | 0;
-    windowZ[i] = cell % size;
+  const cellCol = new Uint8Array(cellCount);
+  const cellZ = new Uint8Array(cellCount);
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    cellCol[cell] = (cell / size) | 0;
+    cellZ[cell] = cell % size;
   }
   const center = (size - 1) / 2;
   for (let x = 0; x < size; x += 1) {
@@ -135,8 +134,8 @@ export function geometryFor(size: number, win = winLength(size)): Geometry {
     columnCount: size * size,
     windows,
     windowCount,
-    windowCol,
-    windowZ,
+    cellCol,
+    cellZ,
     cellStart,
     cellList,
     staticWeight,

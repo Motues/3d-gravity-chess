@@ -9,12 +9,20 @@
  *    对手有双杀点时只靠「堵一步」是拦不住的，所以这层判断必须在搜索里做成强制项：
  *    能双杀直接判胜，被双杀直接判负，这才不会出现「对手两头空的二连没人管」。
  *  - 对手有一步成线点时只搜封堵；两个以上且我方无成线手，直接判负；
+ *  - 「唯一封堵」是强制手，子节点不消耗深度（否则强制链要靠叶子的静态搜索补，
+ *    5³ 这种战术密集的局面会白丢关键层）；单条路径最多延伸 8 次；
+ *  - 根节点在进入主搜索前做一次「对手反杀」过滤：走完这手后对手若在 3–5 层内
+ *    有连续冲四的强制胜，这手直接不展开；
  *  - 叶子用静态搜索把强制手链走完，避免水平线效应；
  *  - 时间与节点双上限，低端设备按节点数降级。
  */
 
 import type { Position } from './position';
 import { WIN_SCORE } from './position';
+import { orderScore, setupOf, threatOf } from './order';
+import { vcfSearch } from './threat';
+
+export { orderScore } from './order';
 
 export interface SearchOptions {
   /** 该时间点必须返回（performance.now 口径）。 */
@@ -43,6 +51,26 @@ export interface SearchOptions {
    * 生成开局库时用它挑「一样好」的备选着法；默认 0（不启用）。
    */
   nearEqualBand?: number;
+  /**
+   * 根节点的「对手反杀」过滤，默认**关**。
+   *
+   * 对每个根候选落子后用 VCF 搜对手的强制胜，命中就把这一手从主搜索里剔除。
+   * 它是 sin-ai.js 最核心的一招，但在本仓库的实测里没赚到：
+   *  - 5³ / 400ms 配对自对弈：开 60%，关 59%（同为 100 局，差异在噪声内）；
+   *  - 5³ / 400ms 对 sin-ai.js：开 25%，关 35%，HEAD 旧引擎 35%。
+   * 也就是说「因为理论上必输而剔除一手」只在对局双方都算得完那条强制线时才划算，
+   * 面对更弱的对手反而丢掉了最好的实战着法。保留开关，默认按实测结果关掉。
+   */
+  opponentVcf?: boolean;
+  /**
+   * LMR（后段安静手降深）在「很靠后」的候选上降几层，默认 1。
+   *
+   * 原来是 2。配对实测：减 2 → 53%，减 1 → 60%（同为 100 局 / 400ms / 5³）。
+   * 4 连里「看着安静、其实一手就能翻盘」的候选比 5 连多得多，重剪枝会漏掉它们。
+   */
+  lmrBackReduction?: number;
+  /** 从第几个候选开始降深（含），默认 3。sin-ai.js 取 6。 */
+  lmrFirst?: number;
 }
 
 /** 根节点某个着法在最后一层完整迭代里的分数。 */
@@ -70,38 +98,82 @@ const FLAG_EXACT = 0;
 const FLAG_LOWER = 1;
 const FLAG_UPPER = 2;
 
-/** 置换表：定长数组 + 恒定替换，避免每步分配与 GC。 */
+/** 单条路径上「唯一封堵」最多延伸几次，防止极端长链把节点数打爆。 */
+const MAX_FORCED_EXT = 8;
+
+/**
+ * 根节点反杀过滤的参数：只看 3 层强制威胁（6 ply），每个候选最多 3000 节点。
+ * 实测 16 层 VCF 在随机局面平均才 1.4ms，这里只会更便宜。
+ */
+const FILTER_MAX_PLIES = 6;
+const FILTER_WIDTH = 8;
+const FILTER_NODES = 3_000;
+
+/**
+ * 置换表：定长数组 + 恒定替换，避免每步分配与 GC。
+ *
+ * `clear()` 只推进 epoch，不再 `fill(0)` 整张表；`stamps` 的初值是 0，
+ * 与任何 epoch 都不相等，所以「刚分配」和「刚清空」都是干净状态。
+ */
 class TranspositionTable {
   private readonly keys: Int32Array;
+  /** 第二套键：只有两个 32 位键都对上才算命中，等价 64 位键。 */
+  private readonly locks: Int32Array;
   private readonly depths: Int8Array;
   private readonly flags: Int8Array;
   private readonly scores: Int32Array;
   private readonly moves: Int16Array;
+  /** 每个槽位最后一次写入时的 epoch。 */
+  private readonly stamps: Int32Array;
   private readonly mask: number;
+  private epoch = 1;
 
   constructor(bits: number) {
     const size = 1 << bits;
     this.mask = size - 1;
     this.keys = new Int32Array(size);
+    this.locks = new Int32Array(size);
     this.depths = new Int8Array(size);
     this.flags = new Int8Array(size);
     this.scores = new Int32Array(size);
     this.moves = new Int16Array(size);
+    this.stamps = new Int32Array(size);
   }
 
+  /** O(1)：只推进 epoch，老条目自动作废。 */
   clear(): void {
-    this.keys.fill(0);
+    // epoch 从 1 起算、Int32 上限 2^31-1，实际对局永远到不了；真到了就整表归零重来。
+    if (this.epoch >= 0x7fff_ff00) {
+      this.stamps.fill(0);
+      this.epoch = 1;
+      return;
+    }
+    this.epoch += 1;
   }
 
-  probeMove(key: number): number {
+  /** 槽位是否存着「本 epoch 的、这个 key 的」条目。 */
+  private live(slot: number, key: number, lock: number): boolean {
+    return (
+      this.stamps[slot] === this.epoch && this.keys[slot] === key && this.locks[slot] === lock
+    );
+  }
+
+  probeMove(key: number, lock: number): number {
     const slot = key & this.mask;
-    return this.keys[slot] === key ? this.moves[slot] : -1;
+    return this.live(slot, key, lock) ? this.moves[slot] : -1;
   }
 
   /** 命中且深度足够时返回分数，否则返回 null。 */
-  probe(key: number, depth: number, alpha: number, beta: number, ply: number): number | null {
+  probe(
+    key: number,
+    lock: number,
+    depth: number,
+    alpha: number,
+    beta: number,
+    ply: number,
+  ): number | null {
     const slot = key & this.mask;
-    if (this.keys[slot] !== key) return null;
+    if (!this.live(slot, key, lock)) return null;
     if (this.depths[slot] < depth) return null;
 
     let score = this.scores[slot];
@@ -114,26 +186,41 @@ class TranspositionTable {
     return score <= alpha ? score : null;
   }
 
-  store(key: number, depth: number, flag: number, score: number, move: number, ply: number): void {
+  store(
+    key: number,
+    lock: number,
+    depth: number,
+    flag: number,
+    score: number,
+    move: number,
+    ply: number,
+  ): void {
     const slot = key & this.mask;
     let stored = score;
     if (score > WIN_SCORE / 2) stored = score + ply;
     else if (score < -WIN_SCORE / 2) stored = score - ply;
 
     this.keys[slot] = key;
+    this.locks[slot] = lock;
     this.depths[slot] = depth;
     this.flags[slot] = flag;
     this.scores[slot] = stored;
     this.moves[slot] = move;
+    this.stamps[slot] = this.epoch;
   }
 }
 
 const TT_CACHE = new Map<number, TranspositionTable>();
 
+/**
+ * 每个尺寸一份表，浏览器与服务端共用。5³ 2^18 条约 5 MB、6³ 2^19 条约 10 MB
+ * （每槽 20 字节：两个键 + 深度 + 标记 + 分数 + 着法 + 时间戳）：
+ * 单步几百万节点，2^17 的 131k 条在 400ms 内就会被冲掉，命中率是白送的。
+ */
 function tableFor(size: number): TranspositionTable {
   let table = TT_CACHE.get(size);
   if (!table) {
-    table = new TranspositionTable(size >= 6 ? 18 : 17);
+    table = new TranspositionTable(size >= 6 ? 19 : 18);
     TT_CACHE.set(size, table);
   }
   return table;
@@ -146,20 +233,21 @@ interface Context {
   nodeLimit: number;
   width: number;
   maxPly: number;
+  /** 棋盘总格数，用来 O(1) 判满盘。 */
+  capacity: number;
+  /** 后段候选的 LMR 降深。 */
+  lmrBack: number;
+  /** 从第几个候选开始 LMR。 */
+  lmrFirst: number;
   tt: TranspositionTable;
   colBuf: Int32Array[];
   blockBuf: Int32Array[];
   orderBuf: Float64Array[];
-  tacticalBuf: Uint8Array[];
+  /** 根节点反杀过滤后的候选缓冲。 */
+  safeBuf: Int32Array;
   killers: Int32Array;
   history: Int32Array;
 }
-
-const threatOf = (pos: Position, player: number, cell: number): number =>
-  player === 1 ? pos.threat1[cell] : pos.threat2[cell];
-
-const setupOf = (pos: Position, player: number, cell: number): number =>
-  player === 1 ? pos.setup1[cell] : pos.setup2[cell];
 
 function legalColumns(pos: Position, out: Int32Array): number {
   let n = 0;
@@ -167,6 +255,16 @@ function legalColumns(pos: Position, out: Int32Array): number {
     if (pos.heights[col] < pos.size) out[n++] = col;
   }
   return n;
+}
+
+/** 找出对手唯一的成线点所在列；没有返回 -1（只在 winMoves === 1 时才需要扫）。 */
+function soleWinColumn(pos: Position, player: number): number {
+  for (let col = 0; col < pos.columnCount; col += 1) {
+    if (pos.heights[col] >= pos.size) continue;
+    const cell = col * pos.size + pos.heights[col];
+    if (threatOf(pos, player, cell) > 0) return col;
+  }
+  return -1;
 }
 
 /**
@@ -194,48 +292,6 @@ export function findDoubleThreat(pos: Position, player: number): number {
   return -1;
 }
 
-/**
- * 单步排序分。数值只用于比较，不参与评估。
- * 立即胜 > 必堵 > 双杀点 > 堵对方双杀点 > 造强制手 > 中心与低层。
- */
-export function orderScore(pos: Position, player: number, col: number): number {
-  const cell = pos.dropCell(col);
-  if (cell < 0) return -Infinity;
-  const mine = threatOf(pos, player, cell);
-  if (mine > 0) return 1e9 + mine;
-  const theirs = threatOf(pos, 3 - player, cell);
-  if (theirs > 0) return 1e8 + theirs;
-
-  const setupMine = setupOf(pos, player, cell);
-  if (setupMine >= 2) return 5e7 + setupMine;
-  const setupTheirs = setupOf(pos, 3 - player, cell);
-  if (setupTheirs >= 2) return 4e7 + setupTheirs;
-
-  const geo = pos.geo;
-  const win = pos.win;
-  const countMine = player === 1 ? pos.count1 : pos.count2;
-  const countTheirs = player === 1 ? pos.count2 : pos.count1;
-
-  let score = geo.staticWeight[cell] * 6 + setupMine * 4_000 + setupTheirs * 2_000;
-  const start = geo.cellStart[cell];
-  const end = geo.cellStart[cell + 1];
-  for (let i = start; i < end; i += 1) {
-    const w = geo.cellList[i];
-    const m = countMine[w];
-    const t = countTheirs[w];
-    if (t > 0) {
-      if (m > 0) continue; // 双方都占，窗口作废
-      if (t === win - 2) score += 40; // 挡住对手的准三连
-      else score += t * 5;
-      continue;
-    }
-    if (m === win - 2) score += 140;
-    else if (m === win - 1) score += 400; // 理论上已被 threat 覆盖
-    else score += m * 10;
-  }
-  return score;
-}
-
 function selectMoves(
   pos: Position,
   player: number,
@@ -246,12 +302,11 @@ function selectMoves(
   ttMove: number,
 ): Int32Array {
   const scores = ctx.orderBuf[ply];
-  const tactical = ctx.tacticalBuf[ply];
   for (let i = 0; i < count; i += 1) {
     const col = cols[i];
+    // 成线 / 必堵 / 双杀这类强制手的排序分都在 1e7 以上，不做纵深裁剪；
+    // 后面加上的 tt / 杀手 / 历史奖励都远小于 1e7，所以排完序还能用分数本身判定。
     let score = orderScore(pos, player, col);
-    // 成线 / 必堵 / 双杀这类强制手不做纵深裁剪。
-    tactical[i] = score >= 1e7 ? 1 : 0;
     if (col === ttMove) score += 5e5;
     const killer = ctx.killers[ply * 2];
     if (col === killer) score += 1e4;
@@ -265,21 +320,24 @@ function selectMoves(
   for (let i = 1; i < count; i += 1) {
     const col = cols[i];
     const score = scores[i];
-    const tag = tactical[i];
     let j = i - 1;
     while (j >= 0 && scores[j] < score) {
       cols[j + 1] = cols[j];
       scores[j + 1] = scores[j];
-      tactical[j + 1] = tactical[j];
       j -= 1;
     }
     cols[j + 1] = col;
     scores[j + 1] = score;
-    tactical[j + 1] = tag;
   }
   return cols;
 }
 
+/**
+ * 静态搜索（强制手链）。
+ *
+ * 只要还有「立即成线 / 必堵 / 一手双杀」，就继续走，直到局面安静为止。
+ * 顺序按便宜到贵排：先看 O(1) 的威胁汇总，只有真的存在必堵点时才去扫列。
+ */
 function quiesce(
   pos: Position,
   turn: number,
@@ -297,31 +355,27 @@ function quiesce(
   }
   // 强制手链太长时不再往下延，直接静态评估（缓冲区按 maxPly 分配）。
   if (ply >= ctx.maxPly) return pos.evaluate(turn);
+  if (pos.stones >= ctx.capacity) return 0;
 
   const opp = 3 - turn;
-  const cols = ctx.colBuf[ply];
-  const n = legalColumns(pos, cols);
-  if (n === 0) return 0;
 
-  let blockCol = -1;
-  let blockCount = 0;
-  for (let i = 0; i < n; i += 1) {
-    const col = cols[i];
-    const cell = pos.dropCell(col);
-    if (threatOf(pos, turn, cell) > 0) return WIN_SCORE - ply;
-    if (threatOf(pos, opp, cell) > 0) {
-      blockCount += 1;
-      blockCol = col;
-    }
-  }
+  // 我方有落下即胜的点：这一支已经赢定。
+  if (pos.winMoves(turn) > 0) return WIN_SCORE - ply;
 
-  if (blockCount >= 2) return -WIN_SCORE + ply;
-  if (blockCount === 0) {
+  const theirWins = pos.winMoves(opp);
+  // 对手两个成线点，堵不过来。
+  if (theirWins >= 2) return -WIN_SCORE + ply;
+
+  if (theirWins === 0) {
     // 双方都没有立即成线点：我方一手双杀就是「两手后必胜」。
     const double = findDoubleThreat(pos, turn);
     if (double >= 0) return WIN_SCORE - ply - 2;
     return pos.evaluate(turn);
   }
+
+  // 对手只有一个成线点：唯一的应手，必须跟进。
+  const blockCol = soleWinColumn(pos, opp);
+  if (blockCol < 0) return pos.evaluate(turn);
 
   const won = pos.make(blockCol, turn);
   const score = won ? WIN_SCORE - ply : -quiesce(pos, opp, -beta, -alpha, ply + 1, ctx);
@@ -336,6 +390,7 @@ function negamax(
   alpha: number,
   beta: number,
   ply: number,
+  ext: number,
   ctx: Context,
 ): number {
   ctx.nodes += 1;
@@ -348,39 +403,46 @@ function negamax(
 
   const opp = 3 - turn;
   const key = (pos.hash ^ pos.zob.turn[turn]) | 0;
+  const lock = (pos.hashHi ^ pos.zob.turnHi[turn]) | 0;
 
   if (depth <= 0) return quiesce(pos, turn, alpha, beta, ply, ctx);
 
-  const cached = ctx.tt.probe(key, depth, alpha, beta, ply);
+  const cached = ctx.tt.probe(key, lock, depth, alpha, beta, ply);
   if (cached !== null) return cached;
-  const ttMove = ctx.tt.probeMove(key);
+  const ttMove = ctx.tt.probeMove(key, lock);
+
+  // 我方一步成线，直接终结这一支（汇总计数是 O(1)，不用再逐列扫）。
+  if (pos.winMoves(turn) > 0) return WIN_SCORE - ply;
+
+  // 对手一步成线：两个以上且我方无成线手，已是必败；一个则只能封堵。
+  const theirWins = pos.winMoves(opp);
+  if (theirWins >= 2) return -WIN_SCORE + ply;
 
   const cols = ctx.colBuf[ply];
   const n = legalColumns(pos, cols);
   if (n === 0) return 0;
 
-  // 我方一步成线，直接终结这一支；顺带收集对手的成线点。
-  const blocks = ctx.blockBuf[ply];
-  let blockCount = 0;
-  for (let i = 0; i < n; i += 1) {
-    const col = cols[i];
-    const cell = pos.dropCell(col);
-    if (threatOf(pos, turn, cell) > 0) return WIN_SCORE - ply;
-    if (threatOf(pos, opp, cell) > 0) blocks[blockCount++] = col;
-  }
-
-  // 对手一步成线：只能封堵；两个以上且我方无成线手，已是必败。
   let list: Int32Array = cols;
   let count = n;
-  if (blockCount > 0) {
-    if (blockCount >= 2) return -WIN_SCORE + ply;
-    list = blocks;
-    count = 1;
+  let forced = false;
+  if (theirWins === 1) {
+    const blockCol = soleWinColumn(pos, opp);
+    if (blockCol >= 0) {
+      list = ctx.blockBuf[ply];
+      list[0] = blockCol;
+      count = 1;
+      forced = true;
+    }
   }
 
   selectMoves(pos, turn, list, count, ctx, ply, ttMove);
-  const tactical = ctx.tacticalBuf[ply];
+  const orderScores = ctx.orderBuf[ply];
   const width = ctx.width < count ? ctx.width : count;
+
+  // 唯一封堵不消耗深度：强制链要继续算下去，不能交给叶子的静态搜索。
+  const extend = forced && ext < MAX_FORCED_EXT && ply + 1 < ctx.maxPly;
+  const childDepth = extend ? depth : depth - 1;
+  const childExt = extend ? ext + 1 : ext;
 
   const alphaOrig = alpha;
   let best = -Infinity;
@@ -393,20 +455,21 @@ function negamax(
     if (won) {
       score = WIN_SCORE - ply;
     } else if (i === 0) {
-      score = -negamax(pos, opp, depth - 1, -beta, -alpha, ply + 1, ctx);
+      score = -negamax(pos, opp, childDepth, -beta, -alpha, ply + 1, childExt, ctx);
     } else {
       // 后段安静手先降深搜（LMR），能超过 alpha 再补一次全深。
       let reduction = 0;
-      if (depth >= 3 && i >= 3 && tactical[i] === 0) {
-        reduction = i >= 8 ? 2 : 1;
-        if (reduction >= depth - 1) reduction = depth - 2;
+      if (depth >= 3 && i >= ctx.lmrFirst && orderScores[i] < 1e7) {
+        reduction = i >= 8 ? ctx.lmrBack : 1;
+        if (reduction >= childDepth) reduction = childDepth - 1;
       }
-      score = -negamax(pos, opp, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, ctx);
+      const reduced = childDepth - reduction;
+      score = -negamax(pos, opp, reduced, -alpha - 1, -alpha, ply + 1, childExt, ctx);
       if (reduction > 0 && score > alpha && !ctx.stop) {
-        score = -negamax(pos, opp, depth - 1, -alpha - 1, -alpha, ply + 1, ctx);
+        score = -negamax(pos, opp, childDepth, -alpha - 1, -alpha, ply + 1, childExt, ctx);
       }
       if (score > alpha && score < beta && !ctx.stop) {
-        score = -negamax(pos, opp, depth - 1, -beta, -alpha, ply + 1, ctx);
+        score = -negamax(pos, opp, childDepth, -beta, -alpha, ply + 1, childExt, ctx);
       }
     }
     pos.unmake(col, turn);
@@ -433,7 +496,7 @@ function negamax(
 
   if (!ctx.stop) {
     const flag = best <= alphaOrig ? FLAG_UPPER : best >= beta ? FLAG_LOWER : FLAG_EXACT;
-    ctx.tt.store(key, depth, flag, best, bestMove, ply);
+    ctx.tt.store(key, lock, depth, flag, best, bestMove, ply);
   }
   return best;
 }
@@ -453,12 +516,10 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
   const colBuf: Int32Array[] = [];
   const blockBuf: Int32Array[] = [];
   const orderBuf: Float64Array[] = [];
-  const tacticalBuf: Uint8Array[] = [];
   for (let i = 0; i < maxPly; i += 1) {
     colBuf.push(new Int32Array(pos.columnCount));
     blockBuf.push(new Int32Array(pos.columnCount));
     orderBuf.push(new Float64Array(pos.columnCount));
-    tacticalBuf.push(new Uint8Array(pos.columnCount));
   }
 
   const ctx: Context = {
@@ -468,11 +529,14 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
     nodeLimit: options.nodeLimit,
     width: options.width,
     maxPly,
+    capacity: pos.size ** 3,
+    lmrBack: options.lmrBackReduction ?? 1,
+    lmrFirst: options.lmrFirst ?? 3,
     tt,
     colBuf,
     blockBuf,
     orderBuf,
-    tacticalBuf,
+    safeBuf: new Int32Array(pos.columnCount),
     killers: new Int32Array(2 * maxPly),
     history: new Int32Array(pos.geo.cellCount),
   };
@@ -498,26 +562,26 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
   }
 
   // 1. 立即成线。
-  for (let i = 0; i < legalCount; i += 1) {
-    const cell = pos.dropCell(legal[i]);
-    if (threatOf(pos, player, cell) > 0) {
-      return shortcut(legal[i], WIN_SCORE, 1);
+  if (pos.winMoves(player) > 0) {
+    for (let i = 0; i < legalCount; i += 1) {
+      const col = legal[i];
+      if (threatOf(pos, player, pos.dropCell(col)) > 0) return shortcut(col, WIN_SCORE, 1);
     }
   }
 
   // 2. 对手一步成线：只能封堵。
-  const blockCols = new Int32Array(pos.columnCount);
-  let blockCount = 0;
-  for (let i = 0; i < legalCount; i += 1) {
-    const col = legal[i];
-    const cell = pos.dropCell(col);
-    if (threatOf(pos, 3 - player, cell) > 0) blockCols[blockCount++] = col;
-  }
-  if (blockCount === 1) {
-    return shortcut(blockCols[0], -WIN_SCORE / 2, 1);
-  }
-  if (blockCount >= 2) {
+  const theirWins = pos.winMoves(3 - player);
+  if (theirWins === 1) {
+    const blockCol = soleWinColumn(pos, 3 - player);
+    if (blockCol >= 0) return shortcut(blockCol, -WIN_SCORE / 2, 1);
+  } else if (theirWins >= 2) {
     // 已经必输：至少挑一个「堵完之后局面最好」的点，而不是在等分里随便捡一个。
+    const blockCols = new Int32Array(pos.columnCount);
+    let blockCount = 0;
+    for (let i = 0; i < legalCount; i += 1) {
+      const col = legal[i];
+      if (threatOf(pos, 3 - player, pos.dropCell(col)) > 0) blockCols[blockCount++] = col;
+    }
     let pick = blockCols[0];
     let pickValue = -Infinity;
     for (let i = 0; i < blockCount; i += 1) {
@@ -539,9 +603,49 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
     return shortcut(double, WIN_SCORE - 2, 2);
   }
 
-  // 4. 迭代加深。
-  const ordered = selectMoves(pos, player, legal, legalCount, ctx, 0, -1);
-  const width = options.width < legalCount ? options.width : legalCount;
+  // 4. 对手反杀过滤：走完这手，对手有没有 3–5 层内的强制胜。
+  //    静态搜索只看「立即成线 / 一手双杀」，看不到对手接下来连冲四的强制线。
+  let rootList: Int32Array = legal;
+  let rootCount = legalCount;
+  if (options.opponentVcf === true && legalCount > 1) {
+    const safe = ctx.safeBuf;
+    const filterCap = Math.min(options.budgetMs * 0.12, 160);
+    let filterDeadline = now() + filterCap;
+    if (filterDeadline > searchDeadline - 1) filterDeadline = searchDeadline - 1;
+
+    let safeCount = 0;
+    for (let i = 0; i < legalCount; i += 1) {
+      // 预算用完：剩下的候选没有反证，按安全处理（保守）。
+      if (i > 0 && now() > filterDeadline) {
+        for (let j = i; j < legalCount; j += 1) safe[safeCount++] = legal[j];
+        break;
+      }
+      const col = legal[i];
+      const won = pos.make(col, player);
+      let unsafe = false;
+      if (!won) {
+        unsafe =
+          vcfSearch(pos, 3 - player, {
+            deadline: filterDeadline,
+            nodeLimit: FILTER_NODES,
+            maxPlies: FILTER_MAX_PLIES,
+            width: FILTER_WIDTH,
+          }) >= 0;
+      }
+      pos.unmake(col, player);
+      if (!unsafe) safe[safeCount++] = col;
+    }
+
+    // 全部被证伪说明已经必败：退回原逻辑，让主搜索（与「必输择优」）自己挑。
+    if (safeCount > 0 && safeCount < legalCount) {
+      rootList = safe;
+      rootCount = safeCount;
+    }
+  }
+
+  // 5. 迭代加深。
+  const ordered = selectMoves(pos, player, rootList, rootCount, ctx, 0, -1);
+  const width = options.width < rootCount ? options.width : rootCount;
   const minFraction = options.minIterFraction ?? 0.45;
 
   let best = ordered[0];
@@ -580,11 +684,11 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
       if (won) {
         score = WIN_SCORE - 1;
       } else if (i === 0) {
-        score = -negamax(pos, 3 - player, depth - 1, -Infinity, -alpha, 1, ctx);
+        score = -negamax(pos, 3 - player, depth - 1, -Infinity, -alpha, 1, 0, ctx);
       } else {
-        score = -negamax(pos, 3 - player, depth - 1, -alpha - 1, -alpha, 1, ctx);
+        score = -negamax(pos, 3 - player, depth - 1, -alpha - 1, -alpha, 1, 0, ctx);
         if (score > alpha && !ctx.stop) {
-          score = -negamax(pos, 3 - player, depth - 1, -Infinity, -alpha, 1, ctx);
+          score = -negamax(pos, 3 - player, depth - 1, -Infinity, -alpha, 1, 0, ctx);
         }
       }
       pos.unmake(col, player);
@@ -645,6 +749,10 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
   if (band > 0 && reached > 0 && completeBest > -Infinity && completeBest < WIN_SCORE - 1000) {
     ctx.deadline = options.deadline - 1;
     ctx.stop = false;
+    // 主搜索可能已经撞到节点上限，那样这一轮会在第一次检查时立刻停摆；
+    // 这段重搜窗口很窄、只走失败快的着法，所以单独记账，受时间约束就够了。
+    const mainNodes = ctx.nodes;
+    ctx.nodes = 0;
     // 置换表里可能有「更深那层」留下的条目，混进来会让分数不可比，先清空。
     ctx.tt.clear();
     const floor = completeBest - band;
@@ -656,8 +764,8 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
       if (won) {
         score = WIN_SCORE - 1;
       } else {
-        score = -negamax(pos, 3 - player, reached - 1, -(completeBest + 1), -floor, 1, ctx);
-        // 罕见：32 位哈希撞车可能给出高于基准的分数。那说明这一手至少和基准一样好，
+        score = -negamax(pos, 3 - player, reached - 1, -(completeBest + 1), -floor, 1, 0, ctx);
+        // 罕见：哈希撞车可能给出高于基准的分数。那说明这一手至少和基准一样好，
         // 按基准处理即可，免把「下界」当成精确值去和别人比。
         if (score > completeBest) score = completeBest;
       }
@@ -670,6 +778,7 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
       refined.sort((a, b) => b.score - a.score);
       rootScores = refined;
     }
+    ctx.nodes += mainNodes;
   }
 
   return { col: best, score: bestScore, depth: reached, nodes: ctx.nodes, scores: rootScores, partial };

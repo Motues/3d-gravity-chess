@@ -87,6 +87,7 @@ test('make / unmake 之后局面完全复原', () => {
 
     const before = {
       hash: pos.hash,
+      hashHi: pos.hashHi,
       stones: pos.stones,
       eval: pos.evaluate(1),
       heights: Array.from(pos.heights),
@@ -113,6 +114,7 @@ test('make / unmake 之后局面完全复原', () => {
     }
 
     assert.equal(pos.hash, before.hash, 'hash 必须复原');
+    assert.equal(pos.hashHi, before.hashHi, 'hashHi 必须复原');
     assert.equal(pos.stones, before.stones, '棋子数必须复原');
     assert.ok(
       Math.abs(pos.evaluate(1) - before.eval) < 1e-6,
@@ -367,10 +369,11 @@ test('近分带重搜：备选分数都在带宽内、都标成精确，且落�
   let checked = 0;
   for (const board of boards) {
     const pos = positionFromNested(board, size, win);
+    // 用节点上限而不是时间上限：这类「跑了几个根着法」的断言不该受机器快慢影响。
     const result = searchRoot(pos, pos.stones === 0 ? 1 : 2, {
-      deadline: performance.now() + 900,
-      budgetMs: 900,
-      nodeLimit: 3_000_000,
+      deadline: performance.now() + 120_000,
+      budgetMs: 120_000,
+      nodeLimit: 1_500_000,
       maxDepth: 10,
       width: 99,
       jitter: 0,

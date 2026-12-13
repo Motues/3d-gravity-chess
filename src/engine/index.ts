@@ -43,6 +43,7 @@ export interface DifficultyProfile {
   nodeLimit: number;
 }
 
+/** 基础档位：尺寸无关的默认值（5³ 口径）。 */
 export const PROFILES: Record<string, DifficultyProfile> = {
   easy: {
     budgetMs: 260,
@@ -72,9 +73,49 @@ export const PROFILES: Record<string, DifficultyProfile> = {
     randomRate: 0,
     vcf: true,
     book: true,
-    nodeLimit: 3_000_000,
+    // 节点上限只是「慢设备兜底」：时间预算先到就按时间停。每节点成本压到
+    // 0.84 µs 以后，2500ms 能算到 300 万节点，上限贴着预算会白丢时间，所以放宽。
+    nodeLimit: 6_000_000,
   },
 };
+
+/**
+ * 按尺寸的档位覆盖。
+ *
+ * 6³ 一局 100–200 手、威胁稀疏，同样 2500ms 只到 6–8 层，所以困难档单独加预算与
+ * 深度上限；简单/中等只要不至于慢到影响手感。5³ 保持原值（一局 20–40 手，
+ * 2500ms 已经能到 8–12 层）。
+ */
+const SIZE_OVERRIDES: Record<number, Record<string, Partial<DifficultyProfile>>> = {
+  6: {
+    easy: { budgetMs: 300, maxDepth: 3 },
+    medium: { budgetMs: 1200, maxDepth: 7, width: 16, nodeLimit: 500_000 },
+    hard: { budgetMs: 3600, maxDepth: 16, nodeLimit: 10_000_000 },
+  },
+};
+
+/** 取某一尺寸 + 难度档的完整配置。 */
+export function profileFor(size: number, difficulty = 'medium'): DifficultyProfile {
+  const base = PROFILES[difficulty] ?? PROFILES.medium;
+  const override = SIZE_OVERRIDES[size]?.[difficulty];
+  return override ? { ...base, ...override } : base;
+}
+
+/** 威胁搜索配置：冲四链在 4 连里短而致命，在 5 连里稀疏，层数给得不一样。 */
+interface VcfConfig {
+  maxPlies: number;
+  width: number;
+  /** 最多占预算的多少。 */
+  share: number;
+  /** 绝对上限（毫秒）。 */
+  capMs: number;
+}
+
+function vcfConfigFor(win: number): VcfConfig {
+  return win >= 5
+    ? { maxPlies: 12, width: 10, share: 0.4, capMs: 700 }
+    : { maxPlies: 16, width: 12, share: 0.45, capMs: 700 };
+}
 
 export interface MoveInput {
   /** board[x][y][z]，0 表示空。 */
@@ -96,6 +137,8 @@ export interface MoveInput {
   random?: () => number;
   /** 强制只用库里的第一个着法（测试与「复现同一局」用）。 */
   deterministicBook?: boolean;
+  /** 覆盖根节点「对手反杀」过滤（自对弈 A/B 用，默认交给引擎）。 */
+  opponentVcf?: boolean;
 }
 
 const now = (): number => performance.now();
@@ -114,12 +157,17 @@ function openingColumn(size: number): number {
 
 /**
  * 计算一手棋。返回 null 表示棋盘已满。
+ *
+ * 三段耗时（查库 / 威胁搜索 / 主搜索）共用同一个绝对 deadline，
+ * 所以单步总耗时不会超过 `budgetMs × 1.05`：主搜索最终拿到的 deadline
+ * 至多比原 deadline 晚 `min(40ms, budgetMs × 0.05)`。
  */
 export function computeMove(input: MoveInput): AutoMove | null {
   const size = Number(input.size) || 5;
   const win = Number(input.win) || winLength(size);
   const player = input.player === 2 ? 2 : 1;
-  const profile = PROFILES[input.difficulty || 'medium'] || PROFILES.medium;
+  const difficulty = input.difficulty || 'medium';
+  const profile = profileFor(size, difficulty);
   const budgetMs = input.budgetMs && input.budgetMs > 0 ? input.budgetMs : profile.budgetMs;
 
   const pos = positionFromNested(input.board, size, win, withParams(input.evalParams ?? {}));
@@ -141,26 +189,31 @@ export function computeMove(input: MoveInput): AutoMove | null {
 
   // 3. 强制胜：先做一次威胁空间搜索。
   if (profile.vcf) {
-    const vcfBudget = Math.min(budgetMs * 0.45, 700);
+    const vcf = vcfConfigFor(win);
+    const vcfBudget = Math.min(budgetMs * vcf.share, vcf.capMs);
     const col = vcfSearch(pos, player, {
       deadline: Math.min(deadline, started + vcfBudget),
       nodeLimit: Math.max(2_000, Math.floor(profile.nodeLimit * 0.4)),
-      maxPlies: 16,
-      width: 12,
+      maxPlies: vcf.maxPlies,
+      width: vcf.width,
     });
     if (col >= 0) return toXY(col, size);
   }
 
-  // 4. 主搜索。
-  const remaining = Math.max(60, deadline - now());
+  // 4. 主搜索。预算可能被前两段吃掉，这里保证它至少还有一点点时间，
+  //    并且额外给的那一点不超过总预算的 5%，这样单步耗时仍然有上限。
+  const left = deadline - now();
+  const floor = Math.min(40, budgetMs * 0.05);
+  const remaining = left > floor ? left : floor;
   const result = searchRoot(pos, player, {
-    deadline,
+    deadline: now() + remaining,
     budgetMs: remaining,
     nodeLimit: profile.nodeLimit,
     maxDepth: profile.maxDepth,
     width: profile.width,
     jitter: profile.jitter,
     randomRate: profile.randomRate,
+    opponentVcf: input.opponentVcf,
   });
 
   if (result.col < 0 || result.col >= pos.columnCount) return null;

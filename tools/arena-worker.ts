@@ -56,6 +56,8 @@ interface Job {
   bOpts: SideOptions;
   aEval?: EvalPatch;
   bEval?: EvalPatch;
+  /** 回传完整着法序列（重复局分析用）。 */
+  record?: boolean;
 }
 
 interface Result {
@@ -63,6 +65,8 @@ interface Result {
   winner: 'A' | 'B' | 'draw';
   plies: number;
   ms: number;
+  /** 只有 `--record` 时才回传（用来做「重复局」分析）。 */
+  moves?: number[];
   error?: string;
 }
 
@@ -174,11 +178,12 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function playGame(job: Job): { winner: 'A' | 'B' | 'draw'; plies: number } {
+function playGame(job: Job): { winner: 'A' | 'B' | 'draw'; plies: number; moves: number[] } {
   const size = job.size;
   const grid = createGrid(size);
   let player: Player = 1;
   let plies = 0;
+  const moves: number[] = [];
 
   for (const col of job.opening) {
     const x = col % size;
@@ -187,6 +192,7 @@ function playGame(job: Job): { winner: 'A' | 'B' | 'draw'; plies: number } {
     if (z < 0) throw new Error(`开局落点非法 ${x},${y}`);
     grid[x][y][z] = player;
     if (checkWin(grid, x, y, z, player)) throw new Error('随机开局本身已经分出胜负');
+    moves.push(col);
     player = player === 1 ? 2 : 1;
     plies += 1;
   }
@@ -200,18 +206,19 @@ function playGame(job: Job): { winner: 'A' | 'B' | 'draw'; plies: number } {
       spec.kind === 'sin'
         ? pickBySin(spec, grid, size, player, job.budgetMs)
         : pickByEngine(spec, opts, evalPatch, job, grid, player);
-    if (!move) return { winner: 'draw', plies };
+    if (!move) return { winner: 'draw', plies, moves };
 
     const [x, y] = move;
     const z = dropZ(grid, x, y);
     if (z < 0) throw new Error(`落点非法 ${x},${y}`);
     grid[x][y][z] = player;
     plies += 1;
-    if (checkWin(grid, x, y, z, player)) return { winner: aTurn ? 'A' : 'B', plies };
+    moves.push(x + y * size);
+    if (checkWin(grid, x, y, z, player)) return { winner: aTurn ? 'A' : 'B', plies, moves };
     player = player === 1 ? 2 : 1;
   }
 
-  return { winner: 'draw', plies };
+  return { winner: 'draw', plies, moves };
 }
 
 function handleLine(line: string): void {
@@ -220,8 +227,9 @@ function handleLine(line: string): void {
   try {
     job = JSON.parse(line) as Job;
     const started = performance.now();
-    const { winner, plies } = playGame(job);
+    const { winner, plies, moves } = playGame(job);
     const result: Result = { id: job.id, winner, plies, ms: Math.round(performance.now() - started) };
+    if (job.record) result.moves = moves;
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } catch (error) {
     const message = error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error);

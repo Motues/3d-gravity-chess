@@ -56,6 +56,8 @@ interface JobSpec {
   bOpts: SideOptions;
   aEval?: Record<string, number>;
   bEval?: Record<string, number>;
+  /** 回传完整着法序列（`--record`，重复局分析用）。 */
+  record?: boolean;
 }
 
 interface GameResult {
@@ -63,6 +65,7 @@ interface GameResult {
   winner: 'A' | 'B' | 'draw';
   plies: number;
   ms: number;
+  moves?: number[];
   error?: string;
 }
 
@@ -312,6 +315,7 @@ async function main(): Promise<void> {
   const bOpts = parsePairs('b-opt');
   const aEval = parseEval('a-eval');
   const bEval = parseEval('b-eval');
+  const record = hasFlag('record');
 
   const pairs = total / 2;
   const jobs: JobSpec[] = [];
@@ -334,6 +338,7 @@ async function main(): Promise<void> {
         bOpts,
         aEval,
         bEval,
+        record,
       });
     }
   }
@@ -424,6 +429,19 @@ async function main(): Promise<void> {
   // 成对开局的设计里，只有「一边双胜」的对携带方向信息（各胜一局的对是 1:1 平手）。
   // 于是用符号检验：H0 下「A 双胜」与「B 双胜」等概率 —— 这就是配对情形的 McNemar。
   const pValue = mcnemarExact(aSweep, bSweep);
+
+  // ---- 以「开局对」为独立单元的置信区间 ----
+  // 同一对里的两局是同一开局、交换先后手，不独立；把每对压成一个 [0, 0.5, 1] 的分数
+  // 再算均值与标准误，才是这套设计的正确口径（比按 400 局算正态 CI 更紧也更诚实）。
+  const pairScores: number[] = [];
+  for (const slot of byPair.values()) {
+    pairScores.push((slot.a + slot.draw * 0.5) / 2);
+  }
+  const pairCount = pairScores.length;
+  const pairMean = pairScores.reduce((acc, value) => acc + value, 0) / Math.max(1, pairCount);
+  const pairVar =
+    pairScores.reduce((acc, value) => acc + (value - pairMean) ** 2, 0) / Math.max(1, pairCount - 1);
+  const pairHalf = 1.96 * Math.sqrt(pairVar / Math.max(1, pairCount));
   const firstRate = aFirstGames ? aFirstWins / aFirstGames : 0;
   const secondRate = aSecondGames ? aSecondWins / aSecondGames : 0;
   const colorHalf = (rate: number, n: number): number =>
@@ -440,7 +458,13 @@ async function main(): Promise<void> {
     `${played} 局 / ${pairs} 个成对开局 / ${workerCount} 进程 / 种子 ${seed}，耗时 ${formatDuration(elapsed)}`,
   );
   console.log(`A ${aWins} : ${bWins} B，和棋 ${draws}`);
-  console.log(`A 得分率 ${pct(scoreRate)} ± ${(half * 100).toFixed(0)}%（95% 置信区间）`);
+  console.log(
+    `A 得分率 ${pct(scoreRate)} ± ${(half * 100).toFixed(0)}%（95% 置信区间，按 ${played} 局独立计算）`,
+  );
+  console.log(
+    `配对口径：${pairCount} 个开局对，每对得分 ${pct(pairMean)} ± ${(pairHalf * 100).toFixed(1)}pp` +
+      `（95% CI，按开局对为单位；每对 = 同一开局交换先后手两局）`,
+  );
   console.log(
     `分颜色：A 先手 ${aFirstWins}/${aFirstGames}（${pct(aFirstGames ? aFirstWins / aFirstGames : 0)}），` +
       `A 后手 ${aSecondWins}/${aSecondGames}（${pct(aSecondGames ? aSecondWins / aSecondGames : 0)}）`,
@@ -469,6 +493,9 @@ async function main(): Promise<void> {
       draws,
       scoreRate,
       halfWidth: half,
+      pairCount,
+      pairMean,
+      pairHalfWidth: pairHalf,
       aFirstWins,
       aFirstGames,
       aSecondWins,

@@ -185,6 +185,7 @@ pnpm diag:stats 2500 6 5    # 置换表命中·替换、静态搜索占比、强
 pnpm diag:chain 600 20      # VCF / VCT 的置换表去重效果（只挑深链局面）
 pnpm diag:nodes 10 400000   # 固定节点预算下的配置对比（aspiration / 桶宽 / 跨手复用）
 pnpm diag:symmetry          # 自同构群、稳定化子分布、评估函数在 8 变换下的一致性
+pnpm diag:dups              # 各批次的开局复用率、重跑「同一局」的比例（--record 时比对到着法）
 ```
 
 端到端测试会真的起一个 HTTP + socket.io 实例，覆盖建房、加入、落子判胜、再来一局、断线重连、随机匹配、超时 AI 代下、对手离开后的房间保留 / 解散，以及实时在线人数与按 IP 建房限流；限流器与客户端 IP 解析另有 `test/ratelimit.test.ts`。

@@ -248,6 +248,11 @@ export class Position {
     return player === 1 ? this.doubleSetup1 : this.doubleSetup2;
   }
 
+  /** 该方当前「能造出成线点」的落点数（即存在冲四着法）。 */
+  setupMoves(player: number): number {
+    return player === 1 ? this.setupMoves1 : this.setupMoves2;
+  }
+
   /** 落子；返回是否立即成线。 */
   make(col: number, player: number): boolean {
     const geo = this.geo;

@@ -69,7 +69,9 @@ bundle 入口优先取 `src/engine/index.ts`（运行镜像里也拷了一份源
 | `threat.ts` | VCF：只走「我方连续成线威胁」，对手被迫封堵，能在几十毫秒内证明 5–9 手必胜 |
 | `book.ts` | 开局库查表；局面按 x-y 的 8 种对称变换归一化，命中后把库里的列逆变换回真实坐标 |
 | `params.ts` | 评估参数集中定义，`tools/tune.ts` 可整体替换 |
-| `index.ts` | 三档难度参数与对外入口 |
+| `four/index.ts` | 5³ 四子棋新决策层（当前最佳 v19b）：通用开局原则、开局 stones=3/5 后手由主搜索决定、旧库兜底、根节点 VCF/VCT、5³ 主搜索参数；只服务 `5³` 困难档 |
+| `four/double-two.ts` | 实验模块（未接入运行时）：双二形态判定与 VCF 复核的递归 TSS，供离线分析与单测 |
+| `index.ts` | 对外难度档与入口。5³：hard=新决策层 `computeFourMove`，medium=原 hard（旧引擎 2500ms），easy=原 medium（旧引擎 900ms），原 easy 退役；6³：原 easy/medium/hard 三档不变，继续走旧路径 |
 
 要点：
 

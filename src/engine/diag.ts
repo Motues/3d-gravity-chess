@@ -48,6 +48,9 @@ export interface SearchStats {
   /** 根节点 aspiration 窗口的重搜次数与失败次数。 */
   aspRetry: number;
   aspFail: number;
+  /** 叶子 VCF 延伸的调用次数与命中次数。 */
+  tssRuns: number;
+  tssHits: number;
 }
 
 export interface ThreatStats {
@@ -96,6 +99,8 @@ export const DIAG: {
     lmrResearch: 0,
     aspRetry: 0,
     aspFail: 0,
+    tssRuns: 0,
+    tssHits: 0,
   },
   threat: {
     nodes: 0,
@@ -131,6 +136,8 @@ export function resetDiag(): void {
   search.lmrResearch = 0;
   search.aspRetry = 0;
   search.aspFail = 0;
+  search.tssRuns = 0;
+  search.tssHits = 0;
   threat.nodes = 0;
   threat.dedup = 0;
   threat.expand = 0;

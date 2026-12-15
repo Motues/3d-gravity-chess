@@ -110,6 +110,25 @@ export interface SearchOptions {
    * 实测 2500ms 下没有出现超预算手，所以默认不开；慢设备或节点预算收紧时再启用。
    */
   forcedExtLimit?: number;
+  /**
+   * 叶子强制链延伸：静态搜索到安静局面时，若我方可造四，跑一次小预算 VCF。
+   *
+   * 主搜索的 horizon 之外经常还剩 4–8 手的连续冲四；只靠 `quiesce` 的
+   * 「立即成线 / 一手双杀」两层会漏掉。默认关（置 true 才启用）；当前 6³ 与
+   * 5³ 新层均未启用，保留作实验与诊断。
+   */
+  threatQuiesce?: boolean;
+  /**
+   * 后段安静手裁剪：深度 1/2 时最多展开前 N 个候选（0 = 关闭）。
+   * 只裁 orderScore < 1e7 的非强制手；成线/封堵/双杀不受影响。
+   */
+  lmpDepth1?: number;
+  lmpDepth2?: number;
+  /**
+   * Futility：深度 1 的安静节点，静态评估 + margin ≤ alpha 时直接返回评估。
+   * 0 = 关闭。只在非强制封堵节点生效，避免漏掉必堵/成线。
+   */
+  futilityMargin?: number;
 }
 
 /** 根节点某个着法在最后一层完整迭代里的分数。 */
@@ -382,7 +401,10 @@ const TT_CACHE = new Map<number, TranspositionTable>();
 function tableFor(size: number): TranspositionTable {
   let table = TT_CACHE.get(size);
   if (!table) {
-    table = new TranspositionTable(size >= 6 ? 19 : 18);
+    // 5³ 从 2^18 提到 2^19：诊断显示 34.5% 的写入在顶掉不同键的活条目，
+    // 桶数翻倍能把替换率压下来（约 +10~20% 有效命中），内存 10MB → 20MB。
+    // 2^20 实测没有更好（100 局后手 14% vs 18%），且多占 20MB，不采用。
+    table = new TranspositionTable(19);
     TT_CACHE.set(size, table);
   }
   return table;
@@ -415,6 +437,14 @@ interface Context {
   forcedExtLimit: number;
   /** 已经用掉的延伸次数。 */
   forcedExt: number;
+  /** 叶子 VCF 剩余调用次数（0 = 关闭）。 */
+  tssCalls: number;
+  /** 叶子 VCF 的总时间上限（与主搜索 deadline 取较早者）。 */
+  tssDeadline: number;
+  /** 深度 1/2 的后段安静手裁剪阈值（0 = 关闭）。 */
+  lmpDepth1: number;
+  lmpDepth2: number;
+  futilityMargin: number;
 }
 
 function selectMoves(
@@ -501,6 +531,23 @@ function quiesce(
     // 双方都没有立即成线点：我方一手双杀就是「两手后必胜」。
     const double = findDoubleThreat(pos, turn);
     if (double >= 0) return WIN_SCORE - ply - 2;
+    // 再往下一层：连续冲四（VCF）可能已经是一条强制胜线。只在「存在造四着法」
+    // 且还有调用额度时跑，单次上限 4ms / 3000 节点，避免把主搜索拖慢。
+    if (ctx.tssCalls > 0 && now() < ctx.tssDeadline && ply >= 2 && pos.setupMoves(turn) > 0) {
+      ctx.tssCalls -= 1;
+      if (DIAG.on) DIAG.search.tssRuns += 1;
+      const tssDeadline = Math.min(ctx.deadline, ctx.tssDeadline, now() + 4);
+      const col = vcfSearch(pos, turn, {
+        deadline: tssDeadline,
+        nodeLimit: 3_000,
+        maxPlies: 12,
+        width: 8,
+      });
+      if (col >= 0) {
+        if (DIAG.on) DIAG.search.tssHits += 1;
+        return WIN_SCORE - ply - 4;
+      }
+    }
     return pos.evaluate(turn);
   }
 
@@ -566,6 +613,12 @@ function negamax(
     }
   }
 
+  // Futility：最后一层、非强制节点，静态评估已经明显低于 alpha 时不再展开。
+  if (depth === 1 && !forced && ctx.futilityMargin > 0) {
+    const staticEval = pos.evaluate(turn);
+    if (staticEval + ctx.futilityMargin <= alpha) return staticEval;
+  }
+
   selectMoves(pos, turn, list, count, ctx, ply, ttMove);
   const orderScores = ctx.orderBuf[ply];
   const width = ctx.width < count ? ctx.width : count;
@@ -587,6 +640,17 @@ function negamax(
   let bestMove = list[0];
 
   for (let i = 0; i < width; i += 1) {
+    // 后段安静手裁剪：只在最底层两层、且当前候选已不是强制手时生效。
+    // orderScores 已降序，遇到安静手即可整段裁掉（后面的分数更低）。
+    if (
+      i > 0 &&
+      !forced &&
+      orderScores[i] < 1e7 &&
+      ((depth === 1 && ctx.lmpDepth1 > 0 && i >= ctx.lmpDepth1) ||
+        (depth === 2 && ctx.lmpDepth2 > 0 && i >= ctx.lmpDepth2))
+    ) {
+      break;
+    }
     const col = list[i];
     const won = pos.make(col, turn);
     let score: number;
@@ -684,6 +748,14 @@ export function searchRoot(pos: Position, player: number, options: SearchOptions
     rootBonus: options.rootBonus ?? null,
     forcedExtLimit: options.forcedExtLimit ?? 0,
     forcedExt: 0,
+    // 默认关：6³ 五子棋必须保持旧行为；5³ 新层需要时显式打开。
+    tssCalls: options.threatQuiesce === true ? 32 : 0,
+    // 叶子强制链只占主搜索预算的 5%（最多 40ms）：它是「补 horizon」，
+    // 不是第二套主搜索；超了就让 PVS 自己继续。
+    tssDeadline: now() + Math.min(40, options.budgetMs * 0.05),
+    lmpDepth1: options.lmpDepth1 ?? 0,
+    lmpDepth2: options.lmpDepth2 ?? 0,
+    futilityMargin: options.futilityMargin ?? 0,
   };
 
   const legal = new Int32Array(pos.columnCount);

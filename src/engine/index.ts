@@ -11,6 +11,7 @@ import { withParams, type EvalParams } from './params';
 import { searchRoot } from './search';
 import { vcfSearch, vctSearch } from './threat';
 import { bookLookup } from './book';
+import { computeFourMove } from './four';
 
 export { winLength } from './geometry';
 export { WIN_SCORE } from './position';
@@ -51,8 +52,16 @@ export interface DifficultyProfile {
   minIterFraction?: number;
 }
 
-/** 基础档位：尺寸无关的默认值（5³ 口径）。 */
-export const PROFILES: Record<string, DifficultyProfile> = {
+type DifficultyLevel = 'easy' | 'medium' | 'hard';
+
+/**
+ * 旧版通用 PVS 引擎的原始三档（5³ 口径）。
+ *
+ * 不再直接作为 5³ 对外的三档名使用：现在 5³ 的 hard 走新四子棋决策层，
+ * medium 沿用这里的旧 hard，easy 沿用这里的旧 medium（旧 easy 退役）。
+ * 6³ 五子棋没有新决策层，仍按原来的 easy / medium / hard 取用。
+ */
+const LEGACY_PROFILES: Record<DifficultyLevel, DifficultyProfile> = {
   easy: {
     budgetMs: 260,
     maxDepth: 2,
@@ -91,13 +100,12 @@ export const PROFILES: Record<string, DifficultyProfile> = {
 };
 
 /**
- * 按尺寸的档位覆盖。
+ * 6³ 旧引擎的按尺寸覆盖（与改动前完全一致）。
  *
  * 6³ 一局 100–200 手、威胁稀疏，同样 2500ms 只到 6–8 层，所以困难档单独加预算与
- * 深度上限；简单/中等只要不至于慢到影响手感。5³ 保持原值（一局 20–40 手，
- * 2500ms 已经能到 8–12 层）。
+ * 深度上限；简单/中等只要不至于慢到影响手感。
  */
-const SIZE_OVERRIDES: Record<number, Record<string, Partial<DifficultyProfile>>> = {
+const LEGACY_SIZE_OVERRIDES: Record<number, Partial<Record<DifficultyLevel, Partial<DifficultyProfile>>>> = {
   6: {
     easy: { budgetMs: 300, maxDepth: 3 },
     medium: { budgetMs: 1200, maxDepth: 7, width: 16, nodeLimit: 500_000 },
@@ -108,11 +116,40 @@ const SIZE_OVERRIDES: Record<number, Record<string, Partial<DifficultyProfile>>>
   },
 };
 
-/** 取某一尺寸 + 难度档的完整配置。 */
-export function profileFor(size: number, difficulty = 'medium'): DifficultyProfile {
-  const base = PROFILES[difficulty] ?? PROFILES.medium;
-  const override = SIZE_OVERRIDES[size]?.[difficulty];
+function legacyProfileFor(size: number, level: DifficultyLevel): DifficultyProfile {
+  const base = LEGACY_PROFILES[level];
+  const override = LEGACY_SIZE_OVERRIDES[size]?.[level];
   return override ? { ...base, ...override } : base;
+}
+
+/**
+ * 对外的 5³ 三档配置：
+ *  - hard   = 新四子棋决策层（`computeFourMove`；预算 2500ms，实际搜索参数在
+ *             `four/index.ts`，这里的旧 PVS 字段只作同预算的数值兜底/诊断）。
+ *  - medium = 原来的 hard（旧通用引擎，2500ms / 14 层）。
+ *  - easy   = 原来的 medium（旧通用引擎，900ms / 5 层）；原 easy 退役。
+ *
+ * 6³ 五子棋仍走 `legacyProfileFor(6, 原档位)`，行为不变。
+ */
+export const PROFILES: Record<DifficultyLevel, DifficultyProfile> = {
+  easy: legacyProfileFor(5, 'medium'),
+  medium: legacyProfileFor(5, 'hard'),
+  hard: legacyProfileFor(5, 'hard'),
+};
+
+function difficultyKey(difficulty: string): DifficultyLevel {
+  return difficulty === 'easy' || difficulty === 'medium' || difficulty === 'hard'
+    ? difficulty
+    : 'medium';
+}
+
+/** 取某一尺寸 + 对外难度档的完整配置。 */
+export function profileFor(size: number, difficulty = 'medium'): DifficultyProfile {
+  const level = difficultyKey(difficulty);
+  if (size === 6) return legacyProfileFor(6, level);
+  if (level === 'easy') return PROFILES.easy;
+  if (level === 'medium') return PROFILES.medium;
+  return PROFILES.hard;
 }
 
 /** 威胁搜索配置：冲四链在 4 连里短而致命，在 5 连里稀疏，层数给得不一样。 */
@@ -222,6 +259,22 @@ export function computeMove(input: MoveInput): AutoMove | null {
   const difficulty = input.difficulty || 'medium';
   const profile = profileFor(size, difficulty);
   const budgetMs = input.budgetMs && input.budgetMs > 0 ? input.budgetMs : profile.budgetMs;
+
+  // 四子棋（5³）：困难档走新决策层（当前最佳算法）；中等/简单分别沿用旧 hard /
+  // 旧 medium，走下面的旧通用路径（`profileFor` 已完成重映射）。
+  // 五子棋（6³）没有新层，三档仍走旧路径，行为不变。
+  if (size === 5 && win === 4 && difficulty === 'hard') {
+    return computeFourMove({
+      board: input.board,
+      size,
+      win,
+      player,
+      budgetMs,
+      evalParams: input.evalParams,
+      random: input.random,
+      skipBook: input.skipBook,
+    });
+  }
 
   const pos = positionFromNested(input.board, size, win, withParams(input.evalParams ?? {}));
   if (pos.stones >= size ** 3) return null;

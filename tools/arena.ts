@@ -4,7 +4,7 @@
  *   pnpm arena                                   # 当前引擎 vs HEAD，100 局 / 5³ / 400ms
  *   pnpm arena --a=src/engine --b=head --games=200
  *   pnpm arena --a=src/engine --b=temp/arena/before/src/engine --a-opt=lmrBackReduction:2
- *   pnpm arena --a=src/engine --b=sin --games=120          # 对 sin-ai.js
+ *   pnpm arena --a=src/engine --b=sin --games=120          # 对 sin-ai.js（--sin-path 换成 v2 亦可）
  *   pnpm arena --a=src/engine --b=head --nodes=200000 --games=20   # 固定节点，可复现
  *
  * 为什么必须成对：5³ 先手胜率接近九成，不配对的话棋力差会被先手优势压成 50% 附近的噪声
@@ -12,7 +12,8 @@
  *
  * 引擎目录约定：目录下必须有 index.ts，导出 positionFromNested / searchRoot / winLength /
  * withParams / computeMove（即 src/engine 的对外入口）。`head` 会自动把 HEAD 的 src/engine
- * 快照到 temp/arena/head；`sin` 走 sin-ai.js 的 searchMove 适配器（只支持 5³）。
+ * 快照到 temp/arena/head；`sin` 走 sin 系 AI 的 searchMove 适配器（只支持 5³），
+ * 同时兼容 UMD 模块（sin-ai-v2）与定义全局函数的老脚本（sin-ai.js）。
  */
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -25,6 +26,8 @@ import { checkWin, createGrid, dropZ, type Player } from '../src/game';
 type Spec = { kind: 'engine'; dir: string } | { kind: 'sin'; file: string };
 
 interface SideOptions {
+  /** 该边的每步时间预算（毫秒）；不填用全局 --budget。 */
+  budgetMs?: number;
   maxDepth?: number;
   width?: number;
   nodeLimit?: number;
@@ -58,6 +61,8 @@ interface JobSpec {
   bEval?: Record<string, number>;
   /** 回传完整着法序列（`--record`，重复局分析用）。 */
   record?: boolean;
+  /** sin 适配器的节点上限（0 = sin 自己的默认值）。 */
+  sinLimit: number;
 }
 
 interface GameResult {
@@ -302,11 +307,19 @@ async function main(): Promise<void> {
   const budgetMs = numberArg('budget', 400);
   const nodes = numberArg('nodes', 0);
   const openingPlies = numberArg('opening', 2);
+  /** 固定开局（逗号分隔的列号）；给出时忽略 --opening，所有对局共用这段前缀。 */
+  const openingColsArg = readArg('opening-cols');
+  const fixedOpening = openingColsArg
+    ? openingColsArg.split(',').filter((part) => part.trim() !== '').map((part) => Number(part))
+    : null;
   const seed = numberArg('seed', 1);
   const mode = (readArg('mode') ?? 'search') as 'search' | 'engine';
   if (mode !== 'search' && mode !== 'engine') throw new Error(`--mode 只能是 search / engine`);
   const difficulty = readArg('difficulty') ?? 'hard';
   const sinPath = readArg('sin-path') ?? path.join(os.homedir(), 'Desktop', 'sin-ai.js');
+  // sin 内部还有一道节点上限。默认 1.5M 会在 2500ms 档先于时间预算生效
+  // （v2 单核约 100 万节点/秒），那等于缩短了 sin 的思考时间，所以放宽到 1200 万。
+  const sinLimit = numberArg('sin-limit', 12_000_000);
   const quiet = hasFlag('quiet');
 
   const a = resolveSpec(readArg('a') ?? 'src/engine', sinPath);
@@ -316,11 +329,13 @@ async function main(): Promise<void> {
   const aEval = parseEval('a-eval');
   const bEval = parseEval('b-eval');
   const record = hasFlag('record');
+  /** 强制 A 执先手（固定开局/单色对照用）。 */
+  const forceAFirst = hasFlag('a-first');
 
   const pairs = total / 2;
   const jobs: JobSpec[] = [];
   for (let pair = 0; pair < pairs; pair += 1) {
-    const opening = openingFor(size, openingPlies, seed + pair);
+    const opening = fixedOpening ?? openingFor(size, openingPlies, seed + pair);
     for (let k = 0; k < 2; k += 1) {
       jobs.push({
         id: jobs.length,
@@ -330,8 +345,11 @@ async function main(): Promise<void> {
         mode,
         difficulty,
         opening,
-        seed: seed + pair,
-        aFirst: k === 0,
+        // 固定开局 / 强制 A 先手时两局不再互为镜像，给每局独立种子避免重复同一盘。
+        seed: forceAFirst || fixedOpening ? seed + pair * 2 + k : seed + pair,
+        // 固定开局时开局前缀永远由玩家 1 落下；再交换颜色会让“固定开局”落到对手手里，
+        // 因此固定开局模式下统一让 A 执先手（用于“同一首手、不同预算”的对照）。
+        aFirst: forceAFirst || fixedOpening ? true : k === 0,
         a: a.spec,
         b: b.spec,
         aOpts,
@@ -339,6 +357,7 @@ async function main(): Promise<void> {
         aEval,
         bEval,
         record,
+        sinLimit,
       });
     }
   }

@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { chooseAutoMove } from '../src/ai';
 import { createGrid, dropZ, type Grid, type Player } from '../src/game';
-import { computeMove, PROFILES } from '../src/engine';
+import { computeMove, PROFILES, profileFor } from '../src/engine';
 import { positionFromNested } from '../src/engine/position';
 import { bookKey, bookLookup, inverseColumn } from '../src/engine/book';
 import { BOOK_DATA } from '../src/engine/book-data';
@@ -169,12 +169,85 @@ test('三档给出的落点始终合法', () => {
   }
 });
 
-test('难度档参数满足「越难算得越久」', () => {
+test('四子棋难度档重映射：hard=新决策层，medium=原 hard，easy=原 medium', () => {
+  // 简单 = 原中等（旧通用引擎 900 ms / 5 层 / 有随机扰动 / 无 VCF），原 easy 退役。
+  assert.deepEqual(profileFor(5, 'easy'), {
+    budgetMs: 900,
+    maxDepth: 5,
+    width: 14,
+    jitter: 6,
+    randomRate: 0.03,
+    vcf: true,
+    vct: false,
+    book: false,
+    nodeLimit: 350_000,
+  });
+  // 中等 = 原 hard（旧通用引擎 2500 ms / 14 层 / 有开局库 / VCF+VCT）。
+  const oldHard = {
+    budgetMs: 2500,
+    maxDepth: 14,
+    width: 99,
+    jitter: 0,
+    randomRate: 0,
+    vcf: true,
+    vct: true,
+    book: true,
+    nodeLimit: 6_000_000,
+  };
+  assert.deepEqual(profileFor(5, 'medium'), oldHard);
+  // 困难 = 新四子棋决策层：预算同为 2500 ms，但走 computeFourMove（空盘固定角 (1,1)）。
+  assert.deepEqual(profileFor(5, 'hard'), oldHard);
+  const board = emptyBoard(5);
+  assert.deepEqual(
+    computeMove({ board, size: 5, win: 4, player: 1, difficulty: 'hard', deterministicBook: true }),
+    { x: 1, y: 1 },
+  );
+  // 简单档走旧引擎空盘占中心 (2,2)，可区分于新层。
+  assert.deepEqual(
+    computeMove({ board, size: 5, win: 4, player: 1, difficulty: 'easy', deterministicBook: true }),
+    { x: 2, y: 2 },
+  );
+});
+
+test('五子棋 6³ 难度档保持原 easy / medium / hard 不变', () => {
+  assert.deepEqual(profileFor(6, 'easy'), {
+    budgetMs: 300,
+    maxDepth: 3,
+    width: 6,
+    jitter: 70,
+    randomRate: 0.22,
+    vcf: false,
+    vct: false,
+    book: false,
+    nodeLimit: 60_000,
+  });
+  assert.deepEqual(profileFor(6, 'medium'), {
+    budgetMs: 1200,
+    maxDepth: 7,
+    width: 16,
+    jitter: 6,
+    randomRate: 0.03,
+    vcf: true,
+    vct: false,
+    book: false,
+    nodeLimit: 500_000,
+  });
+  assert.deepEqual(profileFor(6, 'hard'), {
+    budgetMs: 3600,
+    maxDepth: 16,
+    width: 99,
+    jitter: 0,
+    randomRate: 0,
+    vcf: true,
+    vct: true,
+    book: true,
+    nodeLimit: 10_000_000,
+    minIterFraction: 0.2,
+  });
+  // 对外 PROFILES 的默认口径（5³）仍满足「easy 比 medium 快」。
   assert.ok(PROFILES.easy.budgetMs < PROFILES.medium.budgetMs);
-  assert.ok(PROFILES.medium.budgetMs < PROFILES.hard.budgetMs);
   assert.ok(PROFILES.easy.maxDepth < PROFILES.medium.maxDepth);
-  assert.ok(PROFILES.medium.maxDepth < PROFILES.hard.maxDepth);
-  assert.equal(PROFILES.easy.vcf, false);
+  assert.equal(PROFILES.easy.vcf, true);
   assert.equal(PROFILES.hard.book, true);
 });
 

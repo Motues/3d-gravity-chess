@@ -1,6 +1,6 @@
 {
   "name": "3d-gravity-chess",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "三维重力棋 · 5×5×5 四子 / 6×6×6 五子，支持本地双人 / 联机房间 / AI 对战",
   "private": true,
   "packageManager": "pnpm@11.21.0",

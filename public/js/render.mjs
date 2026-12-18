@@ -7,6 +7,15 @@
  *
  * 绘制原则：靠明度与层次表达体积，不靠发光。所有 "lighter" 混合与
  * shadowBlur 光晕都已移除——棋子本身才是视觉焦点。
+ *
+ * 层次（远 → 近 / 下 → 上）：
+ *   底板与侧壁 → 底面格与阴影 → 玻璃骨架与坐标 → 柱光柱与格心点
+ *   → 深度排序队列（棋子 / 落子动画 / 落点虚线 / 半透明预览球 / 柱顶选中框 / 满列提示）
+ *   → 最后一手环与获胜高亮
+ *
+ * 落点虚线与半透明预览球不搞"永远置顶"的覆盖层：它们和棋子带同一套相机深度、
+ * 一起从远到近绘制。前方的小球会真实地挡住后面的落点虚线与预览球，预览球
+ * 本身半透明地压在虚线平面上；同列上方的落点平面则盖在已有棋子的前面。
  */
 
 import { CONFIG, TAU, cellKey, clamp } from "./config.mjs";
@@ -31,6 +40,13 @@ const cxw = (x) => (x - (state.N - 1) / 2) * CONFIG.CELL;
 const cyw = (y) => (y - (state.N - 1) / 2) * CONFIG.CELL;
 const topZ = () => state.N * CONFIG.LAYER;
 /**
+ * 满列提示的高度：最上面那颗球的球顶切平面（比几何顶面低 LAYER - 2R）。
+ * 正方形"不可放置"提示就贴在这颗球的头顶上，而不是悬在立方体顶面。
+ */
+const fullColumnTopZ = () => (state.N - 1) * CONFIG.LAYER + CONFIG.PIECE_RADIUS * 2 + 0.006;
+/** 棋盘底板的厚度（世界单位）：让棋盘是一块有体积的板，而不是一张零厚度贴片。 */
+const SLAB_THICKNESS = 0.18;
+/**
  * 棋子球心高度：最底层球底正好落在棋盘表面（z = 0），
  * 往上一层再加一个层距。原来的 (z + 0.5) * LAYER 会让底层棋子悬空约 0.12，
  * 看起来像飘在棋盘上。
@@ -45,11 +61,30 @@ function getActiveColumn() {
   // 鼠标悬停优先；只有键盘选过列时才把 selected 当作"当前列"，
   // 否则空棋盘上会凭空浮着一个红框，看起来像没清干净的辅助线。
   if (state.hover) return state.hover;
-  return state.keyboard ? state.selected : null;
+  if (state.keyboard) return state.selected;
+  // 落子动画期间保留落子列的高亮，不让光柱在半空中的球下方突然消失。
+  const anim = state.animation;
+  if (anim) return { x: anim.x, y: anim.y };
+  return null;
 }
 
 function sameColumn(a, b) {
   return Boolean(a) && Boolean(b) && a.x === b.x && a.y === b.y;
+}
+
+/** 当前该用谁的配色画提示：落子动画期间用落子方的颜色（联机时回合已先切到对手）。 */
+function displayPlayer() {
+  return state.animation ? state.animation.player : state.currentPlayer;
+}
+
+/** 把水平面上的圆投影成多边形顶点：柱底接触阴影用。 */
+function projectCircle(wx, wy, wz, radius, segments = 28) {
+  const points = [];
+  for (let i = 0; i < segments; i += 1) {
+    const angle = (i / segments) * TAU;
+    points.push(projectWorld(wx + Math.cos(angle) * radius, wy + Math.sin(angle) * radius, wz));
+  }
+  return points;
 }
 
 function tracePolygon(points) {
@@ -124,11 +159,17 @@ function drawAmbient() {
   ctx.fillRect(0, 0, w, h);
 }
 
-/** 底面：一块实体棋盘板 + 细网格，没有外发光。 */
+/**
+ * 底面：一块有厚度的实体棋盘板 + 细网格，没有外发光。
+ *
+ * 先画朝向镜头的两个侧壁，再画顶面，棋盘就从"一张贴图"变成有体积的底座；
+ * 厚度落在投影为底板预留的下边距内（见 projection.mjs 的 bottom）。
+ */
 function drawFloor() {
   const N = state.N;
   const half = N * CONFIG.CELL * 0.5;
   const z = 0;
+  const basis = state.view.basis;
   const corners = [
     projectWorld(-half, -half, z),
     projectWorld(half, -half, z),
@@ -136,12 +177,49 @@ function drawFloor() {
     projectWorld(-half, half, z),
   ];
 
+  // 朝向镜头的两个侧壁：x 方向与 y 方向各一面，明度略作区分。
+  if (basis) {
+    const sx = basis.w.x >= 0 ? half : -half;
+    const sy = basis.w.y >= 0 ? half : -half;
+    const faces = [
+      {
+        fill: tone("--cv-slab-x", "rgba(13, 15, 18, 0.96)"),
+        a: [sx, -half],
+        b: [sx, half],
+      },
+      {
+        fill: tone("--cv-slab-y", "rgba(19, 22, 27, 0.96)"),
+        a: [-half, sy],
+        b: [half, sy],
+      },
+    ];
+    ctx.save();
+    for (const face of faces) {
+      const topA = projectWorld(face.a[0], face.a[1], z);
+      const topB = projectWorld(face.b[0], face.b[1], z);
+      const bottomB = projectWorld(face.b[0], face.b[1], z - SLAB_THICKNESS);
+      const bottomA = projectWorld(face.a[0], face.a[1], z - SLAB_THICKNESS);
+      ctx.beginPath();
+      ctx.moveTo(topA.x, topA.y);
+      ctx.lineTo(topB.x, topB.y);
+      ctx.lineTo(bottomB.x, bottomB.y);
+      ctx.lineTo(bottomA.x, bottomA.y);
+      ctx.closePath();
+      ctx.fillStyle = face.fill;
+      ctx.fill();
+      ctx.strokeStyle = tone("--cv-slab-edge", "rgba(255, 255, 255, 0.05)");
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   tracePolygon(corners);
   const minY = Math.min(...corners.map((p) => p.y));
   const maxY = Math.max(...corners.map((p) => p.y));
   const floorGradient = ctx.createLinearGradient(0, minY, 0, maxY);
-  floorGradient.addColorStop(0, tone("--cv-floor-a", "rgba(30, 33, 38, 0.92)"));
-  floorGradient.addColorStop(1, tone("--cv-floor-b", "rgba(19, 21, 25, 0.94)"));
+  floorGradient.addColorStop(0, tone("--cv-floor-a", "rgba(34, 37, 43, 0.96)"));
+  floorGradient.addColorStop(1, tone("--cv-floor-b", "rgba(20, 22, 26, 0.97)"));
   ctx.fillStyle = floorGradient;
   ctx.fill();
 
@@ -160,8 +238,8 @@ function drawFloor() {
       ];
       tracePolygon(tile);
       ctx.fillStyle = (x + y) % 2 === 0
-        ? tone("--cv-tile-a", "rgba(255, 255, 255, 0.022)")
-        : tone("--cv-tile-b", "rgba(0, 0, 0, 0.10)");
+        ? tone("--cv-tile-a", "rgba(255, 255, 255, 0.03)")
+        : tone("--cv-tile-b", "rgba(0, 0, 0, 0.13)");
       ctx.fill();
     }
   }
@@ -183,14 +261,14 @@ function drawFloor() {
     ctx.moveTo(p1.x, p1.y);
     ctx.lineTo(p2.x, p2.y);
   }
-  ctx.strokeStyle = tone("--cv-grid", "rgba(255, 255, 255, 0.07)");
+  ctx.strokeStyle = tone("--cv-grid", "rgba(255, 255, 255, 0.075)");
   ctx.lineWidth = 1;
   ctx.stroke();
   ctx.restore();
 
   // 外框比内部格线略重，勾出棋盘轮廓。
   tracePolygon(corners);
-  ctx.strokeStyle = tone("--cv-frame", "rgba(255, 255, 255, 0.14)");
+  ctx.strokeStyle = tone("--cv-frame", "rgba(255, 255, 255, 0.18)");
   ctx.lineWidth = 1;
   ctx.stroke();
 
@@ -198,9 +276,46 @@ function drawFloor() {
     const p = corners[i];
     ctx.beginPath();
     ctx.arc(p.x, p.y, 1.8, 0, TAU);
-    ctx.fillStyle = tone("--cv-corner", "rgba(255, 255, 255, 0.24)");
+    ctx.fillStyle = tone("--cv-corner", "rgba(255, 255, 255, 0.28)");
     ctx.fill();
   }
+}
+
+/**
+ * 接触阴影：每一根有棋子的柱子，在底面投下一团柔和的暗影。
+ *
+ * 没有阴影时底层棋子像悬在格子上；阴影给了"重量压在底板上"的线索，
+ * 柱越高影子略大略深。画在底座格线之后、棋子之前，不影响棋子本身明度。
+ */
+function drawFloorShadows() {
+  const N = state.N;
+  const z = 0.008;
+  ctx.save();
+  for (let x = 0; x < N; x += 1) {
+    for (let y = 0; y < N; y += 1) {
+      let height = 0;
+      while (height < N && state.board[x][y][height] !== null) height += 1;
+      if (!height) continue;
+
+      const wx = cxw(x);
+      const wy = cyw(y);
+      const center = projectWorld(wx, wy, z);
+      if (center.depth <= 0.05) continue;
+
+      const radiusWorld = CONFIG.CELL * (0.39 + 0.032 * Math.min(height, N));
+      const radiusPx = (radiusWorld * state.view.scale) / center.depth;
+      const gx = center.x + radiusPx * 0.10;
+      const gy = center.y + radiusPx * 0.14;
+      const shadow = ctx.createRadialGradient(gx, gy, 0, gx, gy, radiusPx * 1.2);
+      shadow.addColorStop(0, `rgba(0, 0, 0, ${(0.42 + 0.035 * Math.min(height, 4)).toFixed(3)})`);
+      shadow.addColorStop(0.55, "rgba(0, 0, 0, 0.24)");
+      shadow.addColorStop(1, "rgba(0, 0, 0, 0)");
+      tracePolygon(projectCircle(wx, wy, z, radiusWorld, 20));
+      ctx.fillStyle = shadow;
+      ctx.fill();
+    }
+  }
+  ctx.restore();
 }
 
 /**
@@ -365,7 +480,7 @@ function drawColumnGuides() {
   const wx = cxw(active.x);
   const wy = cyw(active.y);
   const full = columnIsFull(active.x, active.y);
-  const color = full ? null : playerPalette(state.currentPlayer);
+  const color = full ? null : playerPalette(displayPlayer());
   const corners = [
     [wx - halfCell, wy - halfCell],
     [wx + halfCell, wy - halfCell],
@@ -389,9 +504,9 @@ function drawColumnGuides() {
       const topY = Math.min(...hull.map((p) => p.y));
       const bottomY = Math.max(...hull.map((p) => p.y));
       const beam = ctx.createLinearGradient(0, topY, 0, bottomY);
-      beam.addColorStop(0, rgba(color.rgb, 0.11));
-      beam.addColorStop(0.6, rgba(color.rgb, 0.06));
-      beam.addColorStop(1, rgba(color.rgb, 0.02));
+      beam.addColorStop(0, rgba(color.rgb, 0.10));
+      beam.addColorStop(0.6, rgba(color.rgb, 0.055));
+      beam.addColorStop(1, rgba(color.rgb, 0.018));
       ctx.fillStyle = beam;
       ctx.fill();
     }
@@ -556,8 +671,9 @@ function drawOrb(wx, wy, wz, player, options = {}) {
     drawSize,
   );
 
-  // 获胜棋子：一圈细白环，而不是发光。
+  // 获胜棋子：一圈细白环，而不是发光。环不跟随深度退晕，保持醒目。
   if (options.winning) {
+    ctx.globalAlpha = 1;
     ctx.beginPath();
     ctx.arc(x, y, radius * 1.16, 0, TAU);
     ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
@@ -575,7 +691,33 @@ function drawOrb(wx, wy, wz, player, options = {}) {
 }
 
 /**
- * 落点预览球：当前悬停列"下一枚会落到哪儿"。
+ * 棋盘上离镜头最近 / 最远的棋子深度：用于按深度轻微压暗远处棋子。
+ * 用固定几何范围而不是当前棋子集合，这样增减棋子时同一颗棋子的明暗不会跳变。
+ */
+function boardDepthRange() {
+  const basis = state.view.basis;
+  if (!basis) return { near: 0, far: 1 };
+  const half = state.N * CONFIG.CELL * 0.5 + CONFIG.PIECE_RADIUS;
+  const zs = [
+    CONFIG.PIECE_RADIUS,
+    (state.N - 1) * CONFIG.LAYER + CONFIG.PIECE_RADIUS,
+  ];
+  let near = Infinity;
+  let far = -Infinity;
+  for (let sx = -1; sx <= 1; sx += 2) {
+    for (let sy = -1; sy <= 1; sy += 2) {
+      for (let i = 0; i < zs.length; i += 1) {
+        const d = cameraDepth(sx * half, sy * half, zs[i]);
+        if (d < near) near = d;
+        if (d > far) far = d;
+      }
+    }
+  }
+  return { near, far: Math.max(far, near + 0.001) };
+}
+
+/**
+ * 落点预览：当前悬停列"下一枚会落到哪儿"。
  * 只有轮到自己、列未满、也没有正在播放落子动画时才给，
  * 避免把对手回合的预判或者半空中的动画球误读成已经落子。
  */
@@ -591,10 +733,44 @@ function landingPreview() {
     wx: cxw(active.x),
     wy: cyw(active.y),
     wz: pieceZ(dropZ),
+    planeZ: dropZ * CONFIG.LAYER + 0.006,
   };
 }
 
-/** 按深度排序绘制棋子、预览球与柱顶边框，保证前后遮挡大致正确。 */
+/**
+ * 落点虚线方格：画在落点平面（该格底面）上。
+ *
+ * 它由深度队列在正确的时机调用，不再强行置顶：同列已有棋子位于平面之下，
+ * 先画、被平面盖住；更近的前排小球在它之后绘制，会真实地挡住虚线。
+ * 深色垫底 + 玩家色虚线只是为了让压在已有棋子上的部分仍然可辨认。
+ */
+function drawLandingMarker(item) {
+  const colors = playerPalette(item.player);
+  const quad = item.corners.map(([wx, wy]) => projectWorld(wx, wy, item.planeZ));
+
+  ctx.save();
+  tracePolygon(quad);
+  ctx.fillStyle = rgba(colors.rgb, 0.07);
+  ctx.fill();
+  ctx.setLineDash([4, 4]);
+  ctx.lineCap = "butt";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = tone("--cv-target-under", "rgba(8, 10, 13, 0.58)");
+  ctx.stroke();
+  ctx.lineWidth = 1.3;
+  ctx.strokeStyle = rgba(colors.rgb, 0.78);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+/**
+ * 深度排序绘制：棋子、落子动画、落点虚线、半透明预览球与柱顶选中框
+ * 共用一份相机深度队列（远 → 近），让前后遮挡关系接近真实三维空间。
+ *
+ * 远处棋子额外按深度轻微压暗（上限约 22%），近处保持原色；
+ * 预览球固定半透明（alpha ≈ 0.32），不参与压暗，避免像一颗已经落下的棋子。
+ */
 function drawSceneObjects(now) {
   const N = state.N;
   const winSet = new Set(state.winningCells.map((c) => cellKey(c.x, c.y, c.z)));
@@ -645,29 +821,68 @@ function drawSceneObjects(now) {
     });
   }
 
-  // 半透明预览球：参与同一套深度排序，前面的棋子会自然遮住它。
+  // 落点虚线与半透明预览球：按各自的相机深度插入同一队列。
+  // 落点平面（该格底面）低于预览球心，先画平面、再把半透明球压在上面；
+  // 更近的前排小球会在它们之后绘制，从而真实地遮挡落点提示与预览球。
   const preview = landingPreview();
   if (preview) {
+    const halfCell = CONFIG.CELL * 0.5;
+    items.push({
+      type: "landing",
+      player: preview.player,
+      planeZ: preview.planeZ,
+      corners: [
+        [preview.wx - halfCell, preview.wy - halfCell],
+        [preview.wx + halfCell, preview.wy - halfCell],
+        [preview.wx + halfCell, preview.wy + halfCell],
+        [preview.wx - halfCell, preview.wy + halfCell],
+      ],
+      depth: cameraDepth(preview.wx, preview.wy, preview.planeZ),
+    });
     items.push({
       type: "ghost",
       player: preview.player,
       wx: preview.wx,
       wy: preview.wy,
       wz: preview.wz,
-      ghost: true,
       winning: false,
       depth: cameraDepth(preview.wx, preview.wy, preview.wz),
     });
   }
 
+  // 柱顶选中框同样参与深度排序：更近的小球可以挡住远处的柱顶框，
+  // 不再像贴在屏幕最上层一样浮在棋子前面。
+  const topMarker = activeTopMarker();
+  if (topMarker) items.push(topMarker);
+
+  // 满列提示：每一根满列都在最上面那颗球的球顶常驻一个灰色方块 + 交叉，
+  // 不依赖鼠标悬停，对局结束后也保留；同样按深度参与排序。
+  for (let x = 0; x < N; x += 1) {
+    for (let y = 0; y < N; y += 1) {
+      if (columnIsFull(x, y)) items.push(fullColumnMarker(x, y));
+    }
+  }
+
   // 远 → 近。
   items.sort((a, b) => b.depth - a.depth);
 
+  const range = boardDepthRange();
+  const span = Math.max(0.001, range.far - range.near);
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
+    if (item.type === "landing") {
+      drawLandingMarker(item);
+      continue;
+    }
+    if (item.type === "top" || item.type === "full") {
+      drawTopMarker(item);
+      continue;
+    }
+    const ghost = item.type === "ghost";
+    const depthMix = clamp((item.depth - range.near) / span, 0, 1);
     drawOrb(item.wx, item.wy, item.wz, item.player, {
       winning: item.winning,
-      alpha: item.ghost ? 0.32 : 1,
+      alpha: ghost ? 0.32 : 1 - 0.22 * depthMix,
     });
   }
 }
@@ -709,87 +924,99 @@ function drawWinningHighlight() {
   ctx.restore();
 }
 
-/** 画悬停/键盘选中列的高亮、落点提示与顶部预览棋子。 */
-function drawActiveOverlay() {
-  if (state.gameOver) return;
+/**
+ * 柱顶选中框：悬停 / 键盘选列 / 落子动画所在列在柱顶的格框（仅未满的列）。
+ * 它作为带深度的元素进入 drawSceneObjects 的排序队列，不再强行压在所有棋子上面。
+ * 净屏模式下与光柱一起收起，避免出现没有光柱相连的孤立浮框。
+ */
+function activeTopMarker() {
+  if (state.gameOver || state.cleanView) return null;
   const active = getActiveColumn();
-  if (!active) return;
+  if (!active) return null;
+  // 满列由常驻的 fullColumnMarker（贴在最上面那颗球的球顶）负责提示，
+  // 不再在立方体顶面重复画框，以免同一个"不可放置"状态出现两个标记。
+  if (columnIsFull(active.x, active.y)) return null;
 
-  const full = columnIsFull(active.x, active.y);
-  const colors = full
-    ? { rgb: tone("--cv-blocked-rgb", "148, 152, 158") }
-    : playerPalette(state.currentPlayer);
-  const hovered = sameColumn(state.hover, active);
+  const colors = playerPalette(displayPlayer());
+  // 鼠标悬停或落子动画期间画实线；仅键盘选列时画虚线，和落点提示区分开。
+  const hovered = state.hover ? sameColumn(state.hover, active) : Boolean(state.animation);
   const halfCell = CONFIG.CELL * 0.5;
   const wx = cxw(active.x);
   const wy = cyw(active.y);
   const z = topZ() + 0.014;
-  const points = [
-    projectWorld(wx - halfCell, wy - halfCell, z),
-    projectWorld(wx + halfCell, wy - halfCell, z),
-    projectWorld(wx + halfCell, wy + halfCell, z),
-    projectWorld(wx - halfCell, wy + halfCell, z),
-  ];
 
-  // 柱顶格：细描边 + 极淡填充，表示"这一列被选中"。
+  return {
+    type: "top",
+    colors,
+    hovered,
+    z,
+    corners: [
+      [wx - halfCell, wy - halfCell],
+      [wx + halfCell, wy - halfCell],
+      [wx + halfCell, wy + halfCell],
+      [wx - halfCell, wy + halfCell],
+    ],
+    depth: cameraDepth(wx, wy, z),
+  };
+}
+
+/**
+ * 满列提示：一列放满后，在该列最上面那颗球的球顶一直显示灰色正方形 + 交叉，
+ * 表示"这一列不可再放置"。不依赖悬停、回合或净屏开关，始终存在；
+ * 被鼠标悬停 / 键盘选中时略微提亮，作为操作反馈。
+ */
+function fullColumnMarker(x, y) {
+  const halfCell = CONFIG.CELL * 0.5;
+  const wx = cxw(x);
+  const wy = cyw(y);
+  const z = fullColumnTopZ();
+  const active = getActiveColumn();
+  return {
+    type: "full",
+    colors: { rgb: tone("--cv-blocked-rgb", "148, 152, 158") },
+    hovered: sameColumn(active, { x, y }),
+    z,
+    corners: [
+      [wx - halfCell, wy - halfCell],
+      [wx + halfCell, wy - halfCell],
+      [wx + halfCell, wy + halfCell],
+      [wx - halfCell, wy + halfCell],
+    ],
+    depth: cameraDepth(wx, wy, z),
+  };
+}
+
+/**
+ * 画柱顶选中框 / 满列方块（由深度队列调用）。
+ * 普通选中框：细描边 + 极淡填充，未悬停时虚线；
+ * 满列提示：实线灰框 + 灰色交叉，常驻但会被更近的前排小球真实遮挡。
+ */
+function drawTopMarker(item) {
+  const isFull = item.type === "full";
+  const points = item.corners.map(([wx, wy]) => projectWorld(wx, wy, item.z));
+  ctx.save();
   tracePolygon(points);
-  ctx.fillStyle = rgba(colors.rgb, 0.07);
+  ctx.fillStyle = rgba(item.colors.rgb, isFull ? (item.hovered ? 0.1 : 0.07) : 0.06);
   ctx.fill();
-  ctx.strokeStyle = rgba(colors.rgb, hovered ? 0.92 : 0.55);
+  ctx.strokeStyle = rgba(
+    item.colors.rgb,
+    isFull ? (item.hovered ? 0.95 : 0.68) : item.hovered ? 0.92 : 0.55,
+  );
   ctx.lineWidth = 1.3;
-  if (!hovered) ctx.setLineDash([5, 4]);
+  if (!isFull && !item.hovered) ctx.setLineDash([5, 4]);
   ctx.stroke();
   ctx.setLineDash([]);
 
-  if (full) {
+  if (isFull) {
     ctx.beginPath();
     ctx.moveTo(points[0].x, points[0].y);
     ctx.lineTo(points[2].x, points[2].y);
     ctx.moveTo(points[1].x, points[1].y);
     ctx.lineTo(points[3].x, points[3].y);
-    ctx.strokeStyle = rgba(colors.rgb, 0.75);
+    ctx.strokeStyle = rgba(item.colors.rgb, item.hovered ? 0.9 : 0.62);
     ctx.lineWidth = 1.2;
     ctx.stroke();
-    return;
   }
-
-  // 只有轮到人类操作时才显示落点。
-  if (!isHumanTurn()) return;
-}
-
-/**
- * 落点标记：在"下一枚棋子会落到的那个格"画一个虚线方格。
- *
- * 画在棋子之前，格子下面的棋子会自然遮住多余的部分；
- * 它同时也是当前立柱的底面，和柱子的四条竖线接在一起。
- */
-function drawLandingMarker() {
-  if (state.gameOver) return;
-  const active = getActiveColumn();
-  if (!active) return;
-  if (columnIsFull(active.x, active.y) || !isHumanTurn()) return;
-
-  const colors = playerPalette(state.currentPlayer);
-  const halfCell = CONFIG.CELL * 0.5;
-  const wx = cxw(active.x);
-  const wy = cyw(active.y);
-  const dropZ = Math.max(0, getDropZ(state.board, active.x, active.y));
-  const z = dropZ * CONFIG.LAYER + 0.004;
-  const quad = [
-    projectWorld(wx - halfCell, wy - halfCell, z),
-    projectWorld(wx + halfCell, wy - halfCell, z),
-    projectWorld(wx + halfCell, wy + halfCell, z),
-    projectWorld(wx - halfCell, wy + halfCell, z),
-  ];
-
-  ctx.save();
-  tracePolygon(quad);
-  ctx.fillStyle = rgba(colors.rgb, 0.07);
-  ctx.fill();
-  ctx.setLineDash([3, 4]);
-  ctx.strokeStyle = rgba(colors.rgb, 0.5);
-  ctx.lineWidth = 1;
-  ctx.stroke();
   ctx.restore();
 }
 
@@ -824,13 +1051,12 @@ export function render(now) {
   ctx.clearRect(0, 0, w, h);
   drawAmbient();
   drawFloor();
+  drawFloorShadows();
   drawCubeEdges();
   drawAxisLabels();
   drawColumnGuides();
   drawCellDots();
-  drawLandingMarker();
   drawSceneObjects(now);
   drawLastMove(now);
   drawWinningHighlight();
-  drawActiveOverlay();
 }

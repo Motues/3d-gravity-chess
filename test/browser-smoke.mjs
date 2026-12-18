@@ -104,11 +104,28 @@ try {
   check("初始回合是红方", (await local.textContent("#turnName")).trim() === "红方");
   check("默认选中双人同屏", (await local.getAttribute('#segMode button[data-mode="local"]', "aria-pressed")) === "true");
   await local.waitForFunction(
-    () => /在线 \d+/.test(document.getElementById("onlineBadge").textContent),
+    () => /联机在线 \d+/.test(document.getElementById("onlineBadge").textContent),
     null,
     { timeout: 5000 },
   );
-  check("顶栏显示实时在线人数", /在线 \d+/.test((await local.textContent("#onlineBadge")).trim()));
+  const readOnlineBadge = async (page) => {
+    const match = /联机在线 (\d+)/.exec(await page.textContent("#onlineBadge"));
+    return match ? Number(match[1]) : NaN;
+  };
+  const onlineAtLocalStart = await readOnlineBadge(local);
+  check("顶栏显示联机在线人数", Number.isInteger(onlineAtLocalStart));
+  check("在线徽标明确标注「联机在线」", (await local.textContent("#onlineBadge")).includes("联机在线"));
+
+  const palette = await local.evaluate(() => {
+    const css = getComputedStyle(document.documentElement);
+    return {
+      p1: css.getPropertyValue("--p1-main").trim(),
+      p2: css.getPropertyValue("--p2-main").trim(),
+      p2rgb: css.getPropertyValue("--p2-rgb").trim(),
+    };
+  });
+  check("棋子配色为红蓝双方", palette.p1 === "#dd5560" && palette.p2 === "#5a93f5", JSON.stringify(palette));
+  check("界面文案已无「黄方 / 黄胜」残留", !(await local.textContent("body")).includes("黄"));
   check("分层小图 5 层", (await local.locator("#stripTrack .layer").count()) === 5);
   check(
     "每层 5 × 5",
@@ -117,17 +134,41 @@ try {
 
   await local.click("#gridToggleBtn");
   check("净屏：隐藏格线", (await local.getAttribute("#gridToggleBtn", "aria-pressed")) === "true");
+  // 净屏后只剩底面与棋子：鼠标指着后排底面格 A5，就应该选中 A5 这一列，
+  // 而不是被前排一根看不见的空柱子用透明包围盒把射线截走。
+  const cleanFloorA5 = await local.evaluate(async () => {
+    const { state } = await import("/js/state.mjs");
+    const { CONFIG } = await import("/js/config.mjs");
+    const { projectWorld } = await import("/js/projection.mjs");
+    const n = state.N;
+    const p = projectWorld(
+      (0 - (n - 1) / 2) * CONFIG.CELL,
+      (n - 1 - (n - 1) / 2) * CONFIG.CELL,
+      0,
+    );
+    return { sx: p.x, sy: p.y };
+  });
+  const stageBox = await local.locator("#boardCanvas").boundingBox();
+  await local.mouse.move(stageBox.x + cleanFloorA5.sx, stageBox.y + cleanFloorA5.sy);
+  await local.waitForFunction(
+    () => !document.getElementById("hoverHud").hidden &&
+      document.getElementById("hoverHud").textContent.includes("A5"),
+    null,
+    { timeout: 3000 },
+  );
+  check("净屏：指到底面 A5 就选中 A5 列", (await local.textContent("#hoverHud")).includes("A5"));
+  await local.mouse.move(stageBox.x + stageBox.width - 8, stageBox.y + 8);
   await local.click("#gridToggleBtn");
   check("净屏：再次点击恢复", (await local.getAttribute("#gridToggleBtn", "aria-pressed")) === "false");
 
   await local.locator("#boardCanvas").focus();
   await local.keyboard.press("Enter");
   await local.waitForFunction(
-    () => document.getElementById("turnName").textContent.trim() === "黄方",
+    () => document.getElementById("turnName").textContent.trim() === "蓝方",
     null,
     { timeout: 3000 },
   );
-  check("落子后轮到黄方", true);
+  check("落子后轮到蓝方", true);
   check("对局记录出现 1 手", (await local.locator("#moveLog .mv").count()) === 1);
   check("上一手显示坐标", (await local.textContent("#lastHint")).includes("C3"));
   check("落点小格标出红子", (await local.locator('#stripTrack .mcell.p1').count()) === 1);
@@ -169,7 +210,7 @@ try {
   check("规则改为连 5 子即胜", (await local.textContent("#ruleWin")).includes("5"));
   check("规则说明显示 6³ 五子棋", (await local.textContent("#ruleMode")).includes("五子棋"));
 
-  // 红方沿底层 y=0 连下 5 子，黄方在 F 列垫子。
+  // 红方沿底层 y=0 连下 5 子，蓝方在 F 列垫子。
   for (let i = 0; i < 5; i += 1) {
     await clickBottomColumn(local, i);
     if (i < 4) await clickBottomColumn(local, 5);
@@ -192,6 +233,12 @@ try {
   console.log("联机模式：建房 + 加入 + 落子同步");
   await local.click('#segMode button[data-mode="online"]');
   await local.waitForSelector("#onlineLobby", { state: "visible" });
+  await local.waitForFunction(
+    (expected) => document.getElementById("onlineBadge").textContent.trim() === `联机在线 ${expected}`,
+    onlineAtLocalStart + 1,
+    { timeout: 5000 },
+  );
+  check("切到联机模式后计入联机在线人数 +1", true);
   check("切换联机显示大厅", true);
   check("大厅可选择每步限时", (await local.locator("#segMoveLimit button").count()) === 3);
 
@@ -223,17 +270,29 @@ try {
   check("等待对手加入", (await local.textContent("#roomRoleText")).includes("等待对手加入"));
 
   const { context: guestCtx, page: guest } = await openPage(browser, "guest");
+  await guest.waitForFunction(
+    (expected) => document.getElementById("onlineBadge").textContent.trim() === `联机在线 ${expected}`,
+    onlineAtLocalStart + 1,
+    { timeout: 5000 },
+  );
+  check("只打开页面的本地/人机访客不计入联机在线人数", true);
   await guest.click('#segMode button[data-mode="online"]');
+  await local.waitForFunction(
+    (expected) => document.getElementById("onlineBadge").textContent.trim() === `联机在线 ${expected}`,
+    onlineAtLocalStart + 2,
+    { timeout: 5000 },
+  );
+  check("第二位玩家切到联机模式后联机在线人数再 +1", true);
   await guest.waitForSelector("#onlineLobby", { state: "visible" });
   await guest.fill("#roomInput", roomCode);
   await guest.click("#joinRoomBtn");
   await guest.waitForSelector("#onlineRoom", { state: "visible" });
   await guest.waitForFunction(
-    () => document.getElementById("roomRoleText").textContent.includes("黄方"),
+    () => document.getElementById("roomRoleText").textContent.includes("蓝方"),
     null,
     { timeout: 5000 },
   );
-  check("第二位玩家以黄方加入", true);
+  check("第二位玩家以蓝方加入", true);
 
   await local.waitForFunction(
     () => document.getElementById("roomRoleText").textContent.includes("对局进行中"),
@@ -255,7 +314,7 @@ try {
     null,
     { timeout: 5000 },
   );
-  check("红方落子同步到黄方", true);
+  check("红方落子同步到蓝方", true);
   check("对手页面出现落子记录", (await guest.locator("#moveLog .mv").count()) === 1);
   check("对手页面小图同步红子", (await guest.locator("#stripTrack .mcell.p1").count()) === 1);
 
@@ -266,7 +325,7 @@ try {
     null,
     { timeout: 5000 },
   );
-  check("黄方落子同步回红方", true);
+  check("蓝方落子同步回红方", true);
   await local.screenshot({ path: "doc/images/game-online.png" });
 
   console.log("刷新后自动重连");
@@ -278,10 +337,10 @@ try {
     { timeout: 6000 },
   );
   check("刷新后自动回到原房间", true);
-  check("重连后仍是黄方", (await guest.textContent("#roomRoleText")).includes("黄方"));
+  check("重连后仍是蓝方", (await guest.textContent("#roomRoleText")).includes("蓝方"));
 
   console.log("联机结算：双方弹窗、对等确认、退出");
-  // 第一局：红方（房主）在底层 y=0 连下 5 子；黄方在 F1 列垫子。
+  // 第一局：红方（房主）在底层 y=0 连下 5 子；蓝方在 F1 列垫子。
   for (let i = 0; i < 5; i += 1) {
     await waitTurn(local, "轮到你");
     await dropBottom(local, i);
@@ -303,16 +362,22 @@ try {
     null,
     { timeout: 8000 },
   );
-  check("房主投票后按钮转为等待", (await local.textContent("#resultRestartBtn")).includes("等待对方"));
+  // 两页各自收到 room:state 的先后不保证，房主自己的按钮也等到位再断言。
+  await local.waitForFunction(
+    () => document.getElementById("resultRestartBtn").textContent.includes("等待对方"),
+    null,
+    { timeout: 8000 },
+  );
+  check("房主投票后按钮转为等待", true);
 
   await guest.click("#resultRestartBtn");
   await local.waitForSelector("#resultCard", { state: "hidden", timeout: 8000 });
   await guest.waitForSelector("#resultCard", { state: "hidden", timeout: 8000 });
   check("双方都确认后才开始新一局", true);
   check("新一局清空记录", (await local.locator("#moveLog .mv").count()) === 0);
-  check("新一局交换先手", (await local.textContent("#turnName")).includes("黄方"));
+  check("新一局交换先手", (await local.textContent("#turnName")).includes("蓝方"));
 
-  // 第二局：黄方先手连下 5 子，然后房主点「退出」回大厅。
+  // 第二局：蓝方先手连下 5 子，然后房主点「退出」回大厅。
   for (let i = 0; i < 5; i += 1) {
     await waitTurn(guest, "轮到你");
     await dropBottom(guest, 6 + i);
@@ -340,6 +405,12 @@ try {
     { timeout: 3000 },
   );
   check("切回本地恢复本地比分", true);
+  await local.waitForFunction(
+    (expected) => document.getElementById("onlineBadge").textContent.trim() === `联机在线 ${expected}`,
+    onlineAtLocalStart + 1,
+    { timeout: 5000 },
+  );
+  check("切回本地双人后不再计入联机在线人数", true);
 
   console.log("人机模式");
   const { context: aiCtx, page: ai } = await openPage(browser, "ai");

@@ -173,24 +173,94 @@ test('HTTP 静态资源与健康检查', async () => {
   assert.equal(missing.status, 404);
 });
 
-test('实时在线人数：连接后能取到当前值，新连接会让数字 +1', async () => {
-  const first = await connect();
-  const second = await connect();
+test('联机在线人数：只统计处于联机模式的连接，本地 / 人机访客不计', async () => {
+  // 仅打开页面的本地双人 / 人机访客：连接用于接收推送，但不应计入在线人数。
+  const visitorA = await connect();
+  const visitorB = await connect();
+  let extra: Socket | null = null;
 
   try {
-    const before = await emitAck<{ online: number }>(second, 'presence:get');
-    assert.ok(before.online >= 2, '已连接的两个客户端都应计入');
+    const base = await emitAck<{ online: number }>(visitorB, 'presence:get');
+    assert.equal(
+      (await emitAck<{ online: number }>(visitorA, 'presence:get')).online,
+      base.online,
+      '仅建立连接（本地 / 人机访客）不改变联机在线人数',
+    );
 
-    const third = await connect();
+    // 进入联机模式：立即计入，并节流广播给所有连接。
+    const pushed = once<{ online: number }>(visitorA, 'presence');
+    const joined = await emitAck<{ ok: boolean; online: number }>(visitorB, 'presence:enter');
+    assert.equal(joined.ok, true);
+    assert.equal(joined.online, base.online + 1, '进入联机模式后回包带回最新人数');
+    assert.equal((await pushed).online, base.online + 1, '在线人数变化会推送给所有人');
+    assert.equal(
+      (await emitAck<{ online: number }>(visitorA, 'presence:get')).online,
+      base.online + 1,
+      '本地访客看到的是联机在线人数，且自己不计入',
+    );
+
+    const again = await emitAck<{ online: number }>(visitorB, 'presence:enter');
+    assert.equal(again.online, base.online + 1, '重复 presence:enter 不重复计数');
+
+    // 留在联机大厅 / 取消匹配都不应把自己移出计数；只有显式离开或断线才移除。
+    const left = await emitAck<{ ok: boolean; online: number }>(visitorB, 'presence:leave');
+    assert.equal(left.ok, true);
+    assert.equal(left.online, base.online, 'presence:leave 后不再计入');
+
+    // 没有显式 enter，只要发起联机动作（建房）也应计入。
+    extra = await connect();
+    const created = await emitAck<any>(extra, 'room:create', { size: 5, moveTimeoutMs: 0 });
+    assert.equal(created.ok, true, '建房成功');
+    assert.equal(
+      (await emitAck<{ online: number }>(visitorA, 'presence:get')).online,
+      base.online + 1,
+      '发起联机建房即视为处于联机模式',
+    );
+    extra.disconnect();
+    extra = null;
+
+    // 断线立即移出计数（无需等广播）。
+    const onlineAgain = await connect();
+    extra = onlineAgain;
+    await emitAck<{ online: number }>(onlineAgain, 'presence:enter');
+    onlineAgain.disconnect();
+    extra = null;
+
+    let current = await emitAck<{ online: number }>(visitorA, 'presence:get');
+    for (let i = 0; i < 50 && current.online !== base.online; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      current = await emitAck<{ online: number }>(visitorA, 'presence:get');
+    }
+    assert.equal(current.online, base.online, '联机连接断线后自动移出在线人数');
+  } finally {
+    extra?.disconnect();
+    visitorA.disconnect();
+    visitorB.disconnect();
+  }
+});
+
+test('健康检查 online 与联机在线人数同口径', async () => {
+  const healthOnline = async (): Promise<number> => {
+    const response = await fetch(`${baseUrl}/healthz`);
+    const body = (await response.json()) as { online: number };
+    return body.online;
+  };
+
+  const visitor = await connect();
+  try {
+    const base = await healthOnline();
+    assert.equal(await healthOnline(), base, '仅连上的本地 / 人机访客不计入 /healthz.online');
+
+    const player = await connect();
     try {
-      const after = await emitAck<{ online: number }>(third, 'presence:get');
-      assert.equal(after.online, before.online + 1, '新连接应立即计入在线人数');
+      const entered = await emitAck<{ online: number }>(player, 'presence:enter');
+      assert.equal(entered.online, base + 1);
+      assert.equal(await healthOnline(), entered.online, '/healthz.online 与 presence 回包一致');
     } finally {
-      third.disconnect();
+      player.disconnect();
     }
   } finally {
-    first.disconnect();
-    second.disconnect();
+    visitor.disconnect();
   }
 });
 
@@ -270,7 +340,7 @@ test('建房 → 加入 → 落子 → 判胜 → 双方再来一局', async () 
     const moves: any[] = [];
     guest.on('game:move', (move) => moves.push(move));
 
-    // 红方（房主）在 (0,0) 竖直四连，青方在 (1,0) 交替应对。
+  // 红方（房主）在 (0,0) 竖直四连，蓝方在 (1,0) 交替应对。
     for (let i = 0; i < 4; i += 1) {
       const ack = await emitAck(host, 'game:drop', { x: 0, y: 0 });
       assert.equal(ack.ok, true, `红方第 ${i + 1} 手应成功`);
@@ -283,7 +353,7 @@ test('建房 → 加入 → 落子 → 判胜 → 双方再来一局', async () 
 
       if (i < 3) {
         const reply = await emitAck(guest, 'game:drop', { x: 1, y: 0 });
-        assert.equal(reply.ok, true, `青方第 ${i + 1} 手应成功`);
+  assert.equal(reply.ok, true, `蓝方第 ${i + 1} 手应成功`);
       }
     }
 
@@ -487,13 +557,13 @@ test('每步限时：超时由 AI 代当前回合方落子，并重新计时', a
     assert.equal(move.player, 1, '超时的是红方（房主）');
     assert.equal(move.auto, true, '这一手由 AI 代下');
     assert.ok(move.z >= 0 && move.z < 5);
-    assert.equal(move.currentPlayer, 2, '轮到青方');
+  assert.equal(move.currentPlayer, 2, '轮到蓝方');
     assert.ok(move.turnRemainingMs > 0, '下一手重新开始计时');
 
     await notice;
 
     const second = await once<any>(host, 'game:move');
-    assert.equal(second.player, 2, '青方也超时后由 AI 代下');
+  assert.equal(second.player, 2, '蓝方也超时后由 AI 代下');
     assert.equal(second.auto, true);
   } finally {
     host.disconnect();

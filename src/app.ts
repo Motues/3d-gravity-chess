@@ -14,7 +14,7 @@ import { Server } from 'socket.io';
 import { buildEngineBundle } from './engine-bundle';
 import { config } from './config';
 import { describeMinify, minifyPublicAssets, serveMinified, type MinifyResult } from './minify';
-import { registerOnline } from './online';
+import { onlineCount, registerOnline } from './online';
 import type { RoomRateLimitOptions } from './ratelimit';
 import { roomCount } from './rooms';
 
@@ -89,12 +89,12 @@ export function createGameServer(options: GameServerOptions = {}): GameServer {
     maxHttpBufferSize: 256 * 1024,
   });
 
-  // 健康检查里带上在线人数与房间数，运维不必再连 socket 才能看到负载。
+  // 健康检查里带上联机在线人数（与顶栏同口径：只算联机模式，含排队与房间）与房间数。
   app.get('/healthz', (c) =>
     c.json({
       ok: true,
       rooms: roomCount(),
-      online: io.sockets.sockets.size,
+      online: onlineCount(io),
       uptime: Math.round(process.uptime()),
       version: config.version,
     }),

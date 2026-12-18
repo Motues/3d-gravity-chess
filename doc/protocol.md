@@ -8,7 +8,7 @@
 | 事件 | 载荷 | ack | 说明 |
 | --- | --- | --- | --- |
 | `room:create` | `{ size?: number, moveTimeoutMs?: number }` | `{ ok, room?, reason? }` | 建房，房主固定红方；尺寸只接受 5 / 6，非法退回默认 5 |
-| `room:join` | `{ code: string }` | `{ ok, room?, reason? }` | 输入 6 位房间号加入，加入者固定青方 |
+| `room:join` | `{ code: string }` | `{ ok, room?, reason? }` | 输入 6 位房间号加入，加入者固定蓝方 |
 | `room:resume` | `{ code, token }` | `{ ok, room?, reason? }` | 断线 / 刷新后凭令牌恢复席位 |
 | `room:leave` | `{}` | `{ ok }` | 主动离开：只释放自己的席位，对手收到 `opponent-left`；双方都离开后房间才解散 |
 | `room:resize` | `{ size: number }` | `{ ok, reason? }` | 仅房主、仅 `waiting` 阶段可在 5 / 6 之间切换 |
@@ -16,7 +16,9 @@
 | `match:cancel` | `{}` | `{ ok }` | 取消排队 |
 | `game:drop` | `{ x: number, y: number }` | `{ ok, reason? }` | 落子请求；服务端校验后广播 `game:move` |
 | `game:rematch` | `{}` | `{ ok, reason? }` | 投票再来一局；双方都投后自动重开 |
-| `presence:get` | `{}` | `{ online: number }` | 查询当前在线人数（连接 / 重连后同步一次） |
+| `presence:enter` | `{}` | `{ ok, online: number }` | 进入联机模式：计入联机在线人数，并立即返回最新人数 |
+| `presence:leave` | `{}` | `{ ok, online: number }` | 离开联机模式（回到本地双人 / 人机）：不再计入联机在线人数 |
+| `presence:get` | `{}` | `{ online: number }` | 查询当前联机在线人数（连接 / 重连后同步一次） |
 
 `moveTimeoutMs` 只接受 `0`（不限时）或 1 秒 ~ 10 分钟，非法值退回服务端默认值 `MOVE_TIMEOUT_MS`（默认 30 秒）；房主的选择对整间房生效，随机匹配沿用先排队那位的选择。
 
@@ -34,7 +36,7 @@
 {
   code: string,                 // 6 位数字房间号
   size: number,                 // 5 或 6（5³ 连四 / 6³ 连五）
-  grid: number[][][],           // grid[x][y][z]，0 空 / 1 红 / 2 青
+  grid: number[][][],           // grid[x][y][z]，0 空 / 1 红 / 2 蓝
   phase: 'waiting' | 'playing' | 'finished',
   currentPlayer: 1 | 2,
   firstPlayer: 1 | 2,           // 本局先手
@@ -97,13 +99,13 @@
 
 ### `presence`
 
-在线人数变化（有人连接 / 断开），服务端节流后广播给所有连接：
+联机在线人数变化（进入 / 离开联机模式、有联机连接断开），服务端节流（200 ms）后广播给所有连接：
 
 ```ts
-{ online: number }   // 当前已连接的 socket 数
+{ online: number }   // 当前处于联机模式且仍连着服务器的 socket 数（含大厅、匹配排队与房间）
 ```
 
-客户端打开页面即建立连接并显示这个数字，因此本地双人 / 人机模式的访客也计入；`presence:get` 用于连接 / 重连后立刻取一次当前值，不必等下一次广播。
+口径：只统计处于联机模式并已连上服务器的连接。切到联机模式后客户端发 `presence:enter`（或发起建房 / 加入 / 恢复 / 匹配时服务端自动计入），大厅、匹配排队、房间等待 / 对局 / 结算都算；切回本地双人或人机时发 `presence:leave`，断线也会自动移除。只打开页面玩本地双人 / 人机的访客虽然也连着 socket 以接收推送，但**不计入**。`presence:enter` / `presence:leave` 的 ack 与 `presence:get` 都返回同一个口径的当前值；客户端连接 / 重连后会立刻同步一次，不必等下一次广播。`/healthz` 的 `online` 字段使用同一口径。
 
 ## 建房限流
 

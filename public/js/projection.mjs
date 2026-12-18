@@ -173,9 +173,76 @@ function rayIntersectAABB(origin, dir, min, max) {
   return t > 0 ? t : null;
 }
 
+/** 射线与球求交：返回最近的正向 t，没有交点返回 null。 */
+function rayIntersectSphere(origin, dir, cx, cy, cz, radius) {
+  const ox = origin.x - cx;
+  const oy = origin.y - cy;
+  const oz = origin.z - cz;
+  const a = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+  if (a < 1e-12) return null;
+  const b = ox * dir.x + oy * dir.y + oz * dir.z;
+  const c = ox * ox + oy * oy + oz * oz - radius * radius;
+  const disc = b * b - a * c;
+  if (disc < 0) return null;
+  const sq = Math.sqrt(disc);
+  const tNear = (-b - sq) / a;
+  if (tNear > 1e-6) return tNear;
+  const tFar = (-b + sq) / a;
+  return tFar > 1e-6 ? tFar : null;
+}
+
+/**
+ * 净屏模式（隐藏格线）下的按可见表面拾取。
+ *
+ * 格线、光柱与格心点都收起来后，画面里只剩底面与棋子；此时不能再拿
+ * "整根柱子的透明包围盒"去挡射线——那会让鼠标明明指着后排的底面格，
+ * 却被前排一根看不见的空柱子截走。改为只认看得见的东西：
+ *   1) 先看射线是否直接点在某个已有棋子的球面上，点到哪一列的球就选哪一列；
+ *   2) 否则让射线与底面（z = 0）求交，落在哪一格底面就选哪一列；
+ *   3) 底面与球都没点中（棋盘外的空白）返回 null。
+ */
+function pickColumnOnVisibleSurface(ray, N) {
+  const R = CONFIG.PIECE_RADIUS;
+  const center = (index) => (index - (N - 1) / 2) * CONFIG.CELL;
+  let ball = null;
+  let ballT = Infinity;
+
+  for (let x = 0; x < N; x += 1) {
+    for (let y = 0; y < N; y += 1) {
+      for (let z = 0; z < N; z += 1) {
+        if (!state.board[x][y][z]) continue;
+        const t = rayIntersectSphere(
+          ray.origin,
+          ray.dir,
+          center(x),
+          center(y),
+          z * CONFIG.LAYER + R,
+          R,
+        );
+        if (t !== null && t < ballT) {
+          ballT = t;
+          ball = { x, y };
+        }
+      }
+    }
+  }
+  if (ball) return ball;
+
+  if (Math.abs(ray.dir.z) < 1e-9) return null;
+  const t = -ray.origin.z / ray.dir.z;
+  if (t <= 0) return null;
+  const hx = ray.origin.x + ray.dir.x * t;
+  const hy = ray.origin.y + ray.dir.y * t;
+  const x = Math.floor(hx / CONFIG.CELL + (N - 1) / 2 + 0.5);
+  const y = Math.floor(hy / CONFIG.CELL + (N - 1) / 2 + 0.5);
+  if (x < 0 || x >= N || y < 0 || y >= N) return null;
+  return { x, y };
+}
+
 /**
  * 列拾取：从鼠标位置发出世界射线，与每根柱子的包围盒求交，
- * 选择最近（最靠前）的一列。入参为画布内 CSS 像素坐标。
+ * 选择最近（最靠前）的一列；净屏模式下改为按可见的底面 / 球面拾取。
+ * 入参为画布内 CSS 像素坐标。
  */
 export function pickColumn(mouseX, mouseY) {
   if (!Number.isFinite(mouseX) || !Number.isFinite(mouseY)) return null;
@@ -186,6 +253,9 @@ export function pickColumn(mouseX, mouseY) {
   if (!ray) return null;
 
   const N = state.N;
+  // 隐藏格线后没有柱体轮廓可参考，鼠标指着哪一格底面就落到哪一列。
+  if (state.cleanView) return pickColumnOnVisibleSurface(ray, N);
+
   const halfCell = CONFIG.CELL * 0.5;
   const zMin = -0.08;
   // 拾取盒必须止步于顶面：早期为了"从上方也能选中"把 zMax 抬高了近一层，

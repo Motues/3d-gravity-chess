@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0c0d0f">
   <meta name="description" content="三维重力棋：5×5×5 四子棋与 6×6×6 五子棋，支持本地双人、联机对战与人机对战。">
   <title>三维重力棋 · 5×5×5 四子 / 6×6×6 五子</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131417'/%3E%3Cpath d='M16 4.6 26 10.4v11.2L16 27.4 6 21.6V10.4L16 4.6Z' fill='none' stroke='%23b9bcc2' stroke-opacity='.6' stroke-width='1.3'/%3E%3Ccircle cx='13.4' cy='14.2' r='3' fill='%23dd5560'/%3E%3Ccircle cx='21.4' cy='19.4' r='2.4' fill='%23d9a259'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131417'/%3E%3Cpath d='M16 4.6 26 10.4v11.2L16 27.4 6 21.6V10.4L16 4.6Z' fill='none' stroke='%23b9bcc2' stroke-opacity='.6' stroke-width='1.3'/%3E%3Ccircle cx='13.4' cy='14.2' r='3' fill='%23dd5560'/%3E%3Ccircle cx='21.4' cy='19.4' r='2.4' fill='%235a93f5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -28,7 +28,7 @@
       <div class="topmeta">
         <span class="badge" id="boardBadge">5 × 5 × 5 · 四子</span>
         <span class="badge" id="modeBadge">本地双人</span>
-        <span class="badge badge-live" id="onlineBadge" title="当前在线人数">在线 —</span>
+        <span class="badge badge-live" id="onlineBadge" title="当前处于联机模式 / 联机对战的在线人数（含匹配排队与房间内玩家）">联机在线 —</span>
       </div>
     </header>
 
@@ -161,7 +161,7 @@
           <div class="label mt" id="firstLabel">先手</div>
           <div class="seg" id="segFirst" role="group" aria-label="先手方">
             <button type="button" data-first="1" class="on" aria-pressed="true">红方先手</button>
-            <button type="button" data-first="2" aria-pressed="false">黄方先手</button>
+            <button type="button" data-first="2" aria-pressed="false">蓝方先手</button>
           </div>
 
           <div class="actions">
@@ -177,7 +177,7 @@
           </div>
           <div class="scores">
             <div class="sc s1"><b id="redScore">0</b><span>红胜</span></div>
-            <div class="sc s2"><b id="amberScore">0</b><span>黄胜</span></div>
+            <div class="sc s2"><b id="blueScore">0</b><span>蓝胜</span></div>
             <div class="sc"><b id="drawScore">0</b><span>和棋</span></div>
           </div>
         </section>

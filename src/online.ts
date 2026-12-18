@@ -11,7 +11,9 @@
  *   match:cancel                        ack { ok }
  *   game:drop    { x, y }               ack { ok, reason? }
  *   game:rematch                        ack { ok, reason? }
- *   presence:get                        ack { online }          （当前在线人数）
+ *   presence:enter                      ack { ok, online }     进入联机模式（计入联机在线人数）
+ *   presence:leave                      ack { ok, online }     离开联机模式（不再计入联机在线人数）
+ *   presence:get                        ack { online }         查询当前联机在线人数
  *
  * 服务端 → 客户端
  *   room:state   RoomSnapshot           （加入 / 重连 / 重开 / 尺寸变更 / 对手上下线 / 离房）
@@ -19,7 +21,12 @@
  *                  scores, nextFirst, auto, turnRemainingMs }
  *   room:notice  { type, message }      轻提示（对手加入 / 离线 / 离开 / 超时 AI 代下 / 房间解散）
  *   match:timeout                       排队超时
- *   presence     { online }             在线人数变化（进出连接，节流后广播）
+ *   presence     { online }             联机在线人数变化（进入 / 离开联机模式、断线，节流后广播）
+ *
+ * 在线人数口径：当前处于联机模式且仍连着服务器的 socket（大厅、匹配排队、
+ * 房间等待 / 对局 / 结算都算）；只打开页面玩本地双人 / 人机的访客不计。
+ * 服务端在收到 presence:enter，或该连接发起任何联机动作（建房 / 加入 / 恢复 /
+ * 匹配）时计入；收到 presence:leave 或断线时移除。
  *
  * 每步限时：服务端持有回合计时器，超时用 src/ai.ts 代当前回合方落子并广播；
  * 任一方掉线时暂停计时，重连后重新计时。
@@ -88,6 +95,21 @@ interface PresenceAck {
   online: number;
 }
 
+interface PresenceModeAck extends PresenceAck {
+  ok: boolean;
+}
+
+/** 每个 socket.io 实例当前处于联机模式的 socket id 集合（见 onlineCount）。 */
+const onlineSocketsByServer = new WeakMap<Server, Set<string>>();
+
+/**
+ * 当前联机在线人数：仅统计处于联机模式并已连上服务器的连接（含排队与房间）。
+ * 供 /healthz 与内部广播共用，和 presence:get 的口径完全一致。
+ */
+export function onlineCount(io: Server): number {
+  return onlineSocketsByServer.get(io)?.size ?? 0;
+}
+
 export interface OnlineOptions {
   /** 覆盖建房限流（测试用）；不传则用 config 里的环境变量值。 */
   roomRateLimit?: Partial<RoomRateLimitOptions>;
@@ -115,16 +137,21 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
     windowMs: options.roomRateLimit?.windowMs ?? config.roomRateWindowMs,
   });
 
-  const PLAYER_LABEL: Record<Player, string> = { 1: '红方', 2: '青方' };
+  const PLAYER_LABEL: Record<Player, string> = { 1: '红方', 2: '蓝方' };
 
-  /** 当前在线人数：所有已连接的 socket（含本地 / 人机模式打开页面的访客）。 */
+  /** 处于联机模式的 socket：只有这些连接计入在线人数。 */
+  const onlineSockets = new Set<string>();
+  onlineSocketsByServer.set(io, onlineSockets);
+
+  /** 当前联机在线人数（大厅 / 排队 / 房间）。
+   *  本地双人 / 人机的访客虽然也连着 socket 以接收推送，但不计入。 */
   function presencePayload(): PresenceAck {
-    return { online: io.sockets.sockets.size };
+    return { online: onlineSockets.size };
   }
 
   let presenceTimer: NodeJS.Timeout | null = null;
 
-  /** 节流广播在线人数；新连接自己会立刻收到一份，不依赖这次广播。 */
+  /** 节流广播联机在线人数。 */
   function schedulePresenceBroadcast(): void {
     if (presenceTimer) return;
     presenceTimer = setTimeout(() => {
@@ -132,6 +159,19 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
       io.emit('presence', presencePayload());
     }, PRESENCE_DEBOUNCE_MS);
     presenceTimer.unref();
+  }
+
+  /** 把连接标记为「处于联机模式」；首次计入时安排一次广播。 */
+  function markOnline(socket: Socket): void {
+    if (onlineSockets.has(socket.id)) return;
+    onlineSockets.add(socket.id);
+    schedulePresenceBroadcast();
+  }
+
+  /** 离开联机模式：立即从计数里移除，并安排广播。 */
+  function markOffline(socket: Socket): void {
+    if (!onlineSockets.delete(socket.id)) return;
+    schedulePresenceBroadcast();
   }
 
   function limitedAck(decision: RateLimitDecision): RoomAck {
@@ -358,12 +398,22 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
   }
 
   io.on('connection', (socket) => {
-    // 在线人数：新连接先拿到当前值，再节流广播给所有人。
+    // 新连接先拿到当前值（只读取，不计入自己——本地 / 人机访客不算在线）。
     socket.emit('presence', presencePayload());
-    schedulePresenceBroadcast();
 
     socket.on('presence:get', (_rawPayload: unknown, rawAck: unknown) => {
       ackOf<PresenceAck>(rawAck)(presencePayload());
+    });
+
+    // 进入 / 离开联机模式：客户端切换模式时告知，回包直接带回最新人数。
+    socket.on('presence:enter', (_rawPayload: unknown, rawAck: unknown) => {
+      markOnline(socket);
+      ackOf<PresenceModeAck>(rawAck)({ ok: true, online: onlineSockets.size });
+    });
+
+    socket.on('presence:leave', (_rawPayload: unknown, rawAck: unknown) => {
+      markOffline(socket);
+      ackOf<PresenceModeAck>(rawAck)({ ok: true, online: onlineSockets.size });
     });
 
     socket.on('room:create', (rawPayload: unknown, rawAck: unknown) => {
@@ -371,6 +421,8 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
       const payload = payloadOf(rawPayload);
       const size = normalizeSize(payload.size) ?? config.defaultSize;
       const moveTimeoutMs = normalizeMoveTimeout(payload.moveTimeoutMs);
+      // 发起联机动作即视为处于联机模式（即使后面被限流 / 无余量也仍在大厅）。
+      markOnline(socket);
 
       if (!canCreateRoom()) {
         reply({ ok: false, reason: 'server-full' });
@@ -399,6 +451,7 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
       const reply = ackOf<RoomAck>(rawAck);
       const payload = payloadOf(rawPayload);
       const code = normalizeRoomCode(payload.code);
+      markOnline(socket);
 
       if (!code) {
         reply({ ok: false, reason: 'invalid-code' });
@@ -439,6 +492,7 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
       const payload = payloadOf(rawPayload);
       const code = normalizeRoomCode(payload.code);
       const token = typeof payload.token === 'string' ? payload.token : '';
+      markOnline(socket);
 
       const room = code ? getRoom(code) : undefined;
       const player = room && token ? findPlayerByToken(room, token) : null;
@@ -519,6 +573,7 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
       const payload = payloadOf(rawPayload);
       const size = normalizeSize(payload.size) ?? config.defaultSize;
       const moveTimeoutMs = normalizeMoveTimeout(payload.moveTimeoutMs);
+      markOnline(socket);
 
       // 先看额度，再动当前房间：被限流时不要把用户从原来的房间里踢出来。
       const rateKey = rateLimitKey(socket);
@@ -672,7 +727,8 @@ export function registerOnline(io: Server, options: OnlineOptions = {}): NodeJS.
     socket.on('disconnect', () => {
       removeSocket(socket.id);
       clearMatchTimer(socket.id);
-      schedulePresenceBroadcast();
+      // 断线即不再计入联机在线人数（重连后会重新 presence:enter）。
+      markOffline(socket);
 
       const room = roomOfSocket(socket.id);
       if (!room) return;

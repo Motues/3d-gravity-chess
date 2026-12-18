@@ -70,13 +70,13 @@ export const PLAYERS = Object.freeze({
     rgb: "221, 85, 96",
   },
   2: {
-    name: "黄方",
-    short: "黄",
-    main: "#d9a259",
-    bright: "#f0c98a",
-    mid: "#cc9648",
-    dark: "#5b3f13",
-    rgb: "217, 162, 89",
+    name: "蓝方",
+    short: "蓝",
+    main: "#5a93f5",
+    bright: "#b9d4ff",
+    mid: "#4a82e6",
+    dark: "#152a5c",
+    rgb: "90, 147, 245",
   },
 });
 

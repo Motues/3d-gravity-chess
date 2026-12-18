@@ -98,7 +98,7 @@ test('回归：开局阶段（还没有满列）也必须走一步必胜', () =>
   for (const size of [5, 6] as const) {
     const win = size === 5 ? 4 : 5;
     const board = emptyBoard(size);
-    // 黄方沿 x 轴连了 win-1 子，只差最后一格。
+    // 蓝方沿 x 轴连了 win-1 子，只差最后一格。
     for (let x = 0; x < win - 1; x += 1) board[x][0][0] = 2;
     board[0][size - 1][0] = 1;
     board[1][size - 1][0] = 1;

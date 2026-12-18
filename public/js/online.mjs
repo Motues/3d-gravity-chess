@@ -60,10 +60,10 @@ export function hasSavedSession() {
 }
 
 /**
- * 页面加载即连上服务端，用于顶栏的实时在线人数。
+ * 页面加载即连上服务端，用于接收顶栏的联机在线人数推送。
  *
- * 本地双人 / 人机模式不依赖联机房间；进入联机模式时复用同一条连接，
- * 不会因为「只想看在线人数」而多开 socket。
+ * 本地双人 / 人机模式不进入联机房间，也不计入在线人数；进入联机模式时
+ * 复用同一条连接，不会因为「只想看在线人数」而多开 socket。
  */
 export function connectPresence() {
   withSocket((instance) => {
@@ -71,7 +71,13 @@ export function connectPresence() {
   });
 }
 
-/** 服务端推送 / 主动查询回来的在线人数。 */
+/** 告诉服务端自己当前是否处于联机模式；回包直接带回最新联机在线人数。 */
+function sendPresenceMode(instance, online) {
+  if (!instance || !instance.connected) return;
+  instance.emit(online ? "presence:enter" : "presence:leave", {}, (res) => applyPresence(res));
+}
+
+/** 服务端推送 / 主动查询回来的联机在线人数。 */
 function applyPresence(payload) {
   const online = Number(payload && payload.online);
   if (!Number.isFinite(online)) return;
@@ -140,8 +146,9 @@ export function setMoveLimit(value) {
 function bindSocketEvents(instance) {
   instance.on("connect", () => {
     state.online.socketReady = true;
-    // 连接 / 重连后同步一次在线人数，之后由 presence 广播增量更新。
+    // 连接 / 重连后同步一次在线人数；若正处于联机模式，顺便重新计入联机在线。
     instance.emit("presence:get", {}, (res) => applyPresence(res));
+    if (state.mode === "online") sendPresenceMode(instance, true);
     if (state.mode === "online" && !resumeAttempted) tryResume(instance);
     updateUI();
   });
@@ -293,15 +300,21 @@ export function enterOnline() {
   updateUI();
 
   withSocket((instance) => {
-    if (instance.connected) tryResume(instance);
+    if (!instance.connected) return;
+    // 切进联机模式即计入联机在线人数（大厅 / 排队 / 房间都算）。
+    sendPresenceMode(instance, true);
+    tryResume(instance);
   });
 }
 
 /** 离开联机模式：退房、取消匹配、清掉会话。 */
 export function leaveOnline() {
   withSocket((instance) => {
+    if (!instance.connected) return;
     instance.emit("room:leave", {}, () => {});
     instance.emit("match:cancel", {}, () => {});
+    // 回到本地双人 / 人机后不再计入联机在线人数。
+    sendPresenceMode(instance, false);
   });
 
   clearSession();

@@ -27,7 +27,7 @@ function cellName(x, y) {
 
 function displayName(player) {
   const color = playerColor(player);
-  if (state.mode === "ai") return player === 2 ? "电脑（黄方）" : "你（红方）";
+  if (state.mode === "ai") return player === 2 ? "电脑（蓝方）" : "你（红方）";
   if (state.mode === "online" && state.online.me) {
     return player === state.online.me ? `你（${color.name}）` : `对手（${color.name}）`;
   }
@@ -73,7 +73,7 @@ function turnInfo() {
     return { name: playerColor(state.currentPlayer).name, sub: "落子中…", dot: String(state.currentPlayer) };
   }
   if (state.mode === "ai" && state.currentPlayer === 2) {
-    return { name: "电脑（黄方）", sub: "正在计算…", dot: "2" };
+    return { name: "电脑（蓝方）", sub: "正在计算…", dot: "2" };
   }
   if (state.mode === "ai") {
     return { name: "你（红方）", sub: "轮到你落子", dot: "1" };
@@ -102,7 +102,7 @@ function stageHintText() {
   if (state.mode === "ai") {
     return state.currentPlayer === 1
       ? "你执红方 · 点击柱子落子 · 拖拽旋转"
-      : "电脑执黄方 · 正在思考 · 拖拽可查看棋盘";
+      : "电脑执蓝方 · 正在思考 · 拖拽可查看棋盘";
   }
 
   const compact = coarsePointer || window.innerWidth <= 620;
@@ -220,7 +220,7 @@ function updateOnlinePanel() {
         : online.opponentLeft ? "对手已离开" : "对局中")
       : "联机大厅";
   } else {
-    ui.modeHint.textContent = state.mode === "ai" ? "电脑执黄" : "随时切换";
+    ui.modeHint.textContent = state.mode === "ai" ? "电脑执蓝" : "随时切换";
   }
   ui.modeBadge.textContent = MODE_NAMES[state.mode] || "本地双人";
 }
@@ -275,7 +275,7 @@ function updateMoveLog() {
 
 function updateScores() {
   ui.redScore.textContent = String(state.scores[1]);
-  ui.amberScore.textContent = String(state.scores[2]);
+  ui.blueScore.textContent = String(state.scores[2]);
   ui.drawScore.textContent = String(state.scores.draw);
 }
 
@@ -295,12 +295,17 @@ function updateViewControls() {
     : "只留底面棋盘、坐标与棋子";
 }
 
-/** 顶栏在线人数徽标：没连上服务器时显示「—」，而不是一个假数字。 */
+/**
+ * 顶栏联机在线人数徽标：只统计处于联机模式的人（大厅 / 匹配排队 / 房间），
+ * 本地双人与仅打开页面的人机访客不计；没连上服务器时显示「—」。
+ */
 export function updateOnlineBadge() {
   const known = state.online.onlineKnown;
   const count = state.online.onlineCount;
-  ui.onlineBadge.textContent = known ? `在线 ${count}` : "在线 —";
-  ui.onlineBadge.title = known ? `当前在线 ${count} 人` : "正在获取在线人数…";
+  ui.onlineBadge.textContent = known ? `联机在线 ${count}` : "联机在线 —";
+  ui.onlineBadge.title = known
+    ? `当前处于联机模式 / 联机对战的在线人数：${count} 人（含匹配排队与房间内玩家）`
+    : "正在获取联机在线人数…";
   ui.onlineBadge.classList.toggle("is-off", !known);
 }
 

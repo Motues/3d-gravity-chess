@@ -173,7 +173,7 @@ export function createRoom(
   return room;
 }
 
-/** 加入空位（固定为青方）；房间已满返回 null。 */
+/** 加入空位（固定为蓝方）；房间已满返回 null。 */
 export function joinRoom(room: Room, socketId: string): RoomPlayer | null {
   if (room.players[2] || !room.players[1]) return null;
 

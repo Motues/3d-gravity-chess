@@ -71,7 +71,7 @@ export const state = {
     rematchYou: false,
     rematchThem: false,
     socketReady: false,
-    /** 服务端推送的当前在线人数；onlineKnown 为 false 时界面显示「—」。 */
+    /** 服务端推送的当前联机在线人数（联机模式，含排队与房间）；onlineKnown 为 false 时界面显示「—」。 */
     onlineCount: 0,
     onlineKnown: false,
     status: "",

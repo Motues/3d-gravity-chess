@@ -58,7 +58,7 @@ export const ui = {
   clearScoreBtn: byId("clearScoreBtn"),
 
   redScore: byId("redScore"),
-  amberScore: byId("amberScore"),
+  blueScore: byId("blueScore"),
   drawScore: byId("drawScore"),
 
   moveLog: byId("moveLog"),
